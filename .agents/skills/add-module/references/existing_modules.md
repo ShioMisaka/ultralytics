@@ -1,6 +1,6 @@
-# 当前模块代码参考
+# 当前模块概览与模板
 
-`ultralytics/nn/modules/fce_block.py` 中已注册的自定义模块概览：
+`ultralytics/nn/modules/fce_block.py` 中已注册的自定义模块（均通过 `ultralytics/nn/modules/__init__.py` 导出，并自动兼容 `v8.4+` `_SafeLoad`）：
 
 | 模块 | 构造参数 | 核心作用 |
 |------|---------|----------|
@@ -11,24 +11,32 @@
 
 完整源码请直接阅读 `ultralytics/nn/modules/fce_block.py`。
 
-## 新模块模板
+## 新模块模板（Ultralytics Google Docstring 风格）
 
 ```python
 class YourModule(nn.Module):
-    """模块描述
+    """Short one-line description of YourModule."""
 
-    Args:
-        inp: 输入通道数
-        oup: 输出通道数
-        param1: 参数1说明
-        param2: 参数2说明
-    """
+    def __init__(self, inp: int, oup: int, param1: int = 16, param2: int = 4):
+        """Initialize YourModule.
 
-    def __init__(self, inp: int, oup: int, param1: int = default1, param2: int = default2):
+        Args:
+            inp (int): Number of input channels.
+            oup (int): Number of output channels.
+            param1 (int): Description of param1.
+            param2 (int): Description of param2.
+        """
         super().__init__()
         # 模块实现
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 前向传播
+        """Perform forward pass.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (N, C, H, W).
+
+        Returns:
+            (torch.Tensor): Output tensor of shape (N, oup, H, W).
+        """
         return x
 ```

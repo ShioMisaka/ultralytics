@@ -1,88 +1,70 @@
 # 参数解析模式
 
-在 `ultralytics/nn/tasks.py` 的 `parse_model()` 方法中配置参数解析逻辑（位于 `elif m is Concat:` 之后）。
+在 `ultralytics/nn/tasks.py` 的 `parse_model()` 方法中配置模块注册与参数解析。
 
 ## 核心变量
 
 | 变量 | 含义 |
 |------|------|
-| `f` | 输入层索引（-1=上一层，列表=多层） |
-| `ch` | 各层输出通道数的列表 |
-| `ch[f]` | 输入层的输出通道数（当前层的输入通道） |
+| `f` | 输入层索引（`-1` 为上一层，`list[int]` 为多分支输入） |
+| `ch` | 各层输出通道数列表 |
+| `ch[f]` | 上一层输出通道数（已应用 `width` 缩放） |
 | `args` | YAML 中配置的参数列表 |
-| `c2` | 当前层的输出通道数（传递给下一层） |
-| `width` | 全局宽度缩放系数 |
-| `max_channels` | 最大通道数限制 |
-| `make_divisible()` | 确保通道数能被 8 整除 |
+| `c2` | 当前层输出通道数（写入 `ch` 供后续层使用） |
+| `width` | 全局宽度缩放系数（由模型 `scale` 决定） |
+| `max_channels` | 最大通道数上限 |
+| `make_divisible()` | 将通道数对齐到 8 的倍数 |
 
 ## 解析模式
 
-### 模式 1: 单输入，输出通道可选
+### 模式 0: 优先复用 Ultralytics 原生 `base_modules` / `repeat_modules`
 
-适用于大多数模块，自动从上一层获取输入通道。
+若新模块满足标准签名 `(c1, c2, *extra_args)`（且 YAML 必填输出通道 `args[0]`），直接将其加入 `parse_model()` 顶部的 `base_modules` 即可自动完成 `c1 = ch[f]` 与 `c2 = make_divisible(min(args[0], max_channels) * width, 8)`；若还接受重复次数参数 `n`（签名 `(c1, c2, n, *extra_args)`），再加入 `repeat_modules`。无需编写额外 `elif` 分支，对上游代码侵入最小。
+
+### 模式 1: 单输入，输出通道可选（`elif m is Concat:` 后）
+
+适用于允许省略 `oup`（默认等于输入通道 `inp`）或含自适应参数的注意力/增强模块：
 
 ```python
 elif m is YourModule:
-    inp = ch[f]                           # 自动获取上一层输出通道
-    oup = args[0] if args else inp        # YAML 未指定则等于输入
-    if args:                               # 只有 YAML 明确指定时才应用 width 缩放
+    inp = ch[f]
+    oup = args[0] if args else inp
+    if args:  # 仅当 YAML 显式指定输出通道时应用 width 缩放，避免对 ch[f] 二次缩放
         oup = make_divisible(min(oup, max_channels) * width, 8)
     param = args[1] if len(args) > 1 else default
-    c2 = oup                               # 设置输出通道
-    args = [inp, oup, param]               # 构造完整参数列表
+    c2 = oup
+    args = [inp, oup, param]
 ```
 
-**示例**：`CoordAtt`, `CoordCrossAtt`, `BiCoordCrossAtt`
+**示例**：`CoordAtt`、`CoordCrossAtt`、`BiCoordCrossAtt`
 
-### 模式 2: 多输入列表
+### 模式 2: 多输入特征融合（`list[int]` 通道）
 
-适用于融合多个输入的模块（如特征融合）。
+适用于融合多个输入特征层的模块：
 
 ```python
-elif m is YourMultiInputModule:
-    # 从多个输入层提取通道数
+elif m is YourFusionModule:
     c1 = [ch[x] for x in f] if isinstance(f, list) else [ch[f]]
-    c2 = args[0] if args else max(c1)     # 默认取最大通道数
-    c2 = make_divisible(min(c2, max_channels) * width, 8)
+    if args:
+        c2 = make_divisible(min(args[0], max_channels) * width, 8)
+    else:
+        c2 = max(c1)  # ch[x] 已经过 width 缩放，默认不再二次乘 width
     args = [c1, c2]
 ```
 
-**示例**：`BiFPN_Concat`
+> **历史兼容说明**：现有 `BiFPN_Concat` 的解析分支保留了早期 `c2 = make_divisible(min(c2, max_channels) * width, 8)` 逻辑（即使 `args` 为空也会再乘一次 `width`），以兼容已有论文架构与权重，**请勿随意改动 `BiFPN_Concat` 既有分支**；但新增多输入融合模块建议采用上方不二次缩放的写法。
 
-### 模式 3: 固定输出通道
+### 模式 3: 固定输出通道（不随 `width` 缩放）
 
-适用于输出通道固定的模块。
+适用于输出通道必须固定的特殊层：
 
 ```python
 elif m is YourFixedOutputModule:
     inp = ch[f]
-    c2 = args[0]                          # 直接使用 YAML 中指定的值
+    c2 = args[0]
     args = [inp, c2]
 ```
 
-### 模式 4: 多可选参数
+### 模式 4: 多可选参数（含自适应 `reduction` / `num_heads`）
 
-```python
-elif m is YourComplexModule:
-    inp = ch[f]
-    oup = args[0] if args else inp
-    if args:
-        oup = make_divisible(min(oup, max_channels) * width, 8)
-    param1 = args[1] if len(args) > 1 else default1
-    param2 = args[2] if len(args) > 2 else default2
-    param3 = args[3] if len(args) > 3 else default3
-    c2 = oup
-    args = [inp, oup, param1, param2, param3]
-```
-
-## YOLO scale 缩放支持
-
-当模块的输出通道需要响应全局 `width` 缩放时：
-
-```python
-oup = args[0] if args else inp
-if args:  # 只有 YAML 明确指定时才应用 width 缩放
-    oup = make_divisible(min(oup, max_channels) * width, 8)
-```
-
-**注意**：只在 YAML 明确指定输出通道时应用缩放，默认值（`oup = inp`）不缩放。
+参考 `tasks.py` 中 `BiCoordCrossAtt` 的实现：当 YAML 未指定 `reduction` 或 `num_heads` 时，按 `inp` 动态计算并确保每个注意力头至少 8 个通道，防止在 `n` 尺度下出现 `dim_head == 0` 导致除零或 reshape 失败。
