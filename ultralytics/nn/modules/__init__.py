@@ -75,6 +75,12 @@ from .conv import (
     RepConv,
     SpatialAttention,
 )
+from .fce_block import (
+    BiCoordCrossAtt,
+    BiFPN_Concat,
+    CoordAtt,
+    CoordCrossAtt,
+)
 from .head import (
     OBB,
     OBB26,
@@ -190,4 +196,8 @@ __all__ = (
     "YOLOESegment",
     "YOLOESegment26",
     "v10Detect",
+    "BiFPN_Concat",
+    "CoordAtt",
+    "CoordCrossAtt",
+    "BiCoordCrossAtt",
 )
