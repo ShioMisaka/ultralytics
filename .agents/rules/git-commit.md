@@ -5,6 +5,7 @@
 1. **禁止推送到上游仓库（`upstream`）**：所有 `git push` 只允许推送到 `origin`（`https://github.com/ShioMisaka/ultralytics.git`）。
 2. **`main` 分支保持纯净**：`main` 严格与 `upstream/main` 一致，禁止在 `main` 上直接提交自研代码，仅用于 `--ff-only` 同步上游更新。
 3. **开发均在 `fce` 分支进行**：所有自研模块、配置、测试与文档变更都在 `fce` 分支（或从 `fce` 切出的特性分支）上提交并推送到 `origin`。
+4. **同步 `main` 到 `fce` 必须使用 `rebase`，禁止使用 `merge`**：从 `upstream/main` 快进更新 `main` 后，在 `fce` 分支执行 `git rebase main` 保持线性提交历史，禁止用 `git merge main` 产生合并提交；验证测试通过后再使用 `git push --force-with-lease origin fce` 推送到 `origin`。
 
 ## 提交信息格式（Conventional Commits）
 

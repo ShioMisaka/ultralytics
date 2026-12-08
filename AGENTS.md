@@ -9,18 +9,20 @@
 
 1. **永远不要推送到上游仓库（`upstream`）**，所有 `git push` 只允许推送到 `origin`。
 2. **`main` 分支与 `upstream/main` 保持完全一致，不做任何本地修改或自研提交**。
-3. **`fce` 分支作为自研开发分支**，所有自研代码、配置、测试与文档变更均在 `fce` 分支进行，按需求从上游拉取新内容后再合并/变基到 `fce`：
+3. **`fce` 分支作为自研开发分支**，所有自研代码、配置、测试与文档变更均在 `fce` 分支进行。
+4. **同步上游更新到 `fce` 必须使用 `rebase`，禁止使用 `merge`**：拉取上游并快进 `main` 后，在 `fce` 上执行 `git rebase main` 以保持自研提交线性叠加在 `main` 之上，验证测试通过后再以 `--force-with-lease` 推送到 `origin`：
 
 ```bash
 git fetch upstream main
 git checkout main && git merge --ff-only upstream/main && git push origin main
-git checkout fce && git merge main   # 或 git rebase main
+git checkout fce && git rebase main
 python tests/test_fce_modules.py
+git push --force-with-lease origin fce
 ```
 
 ## 自研改动清单（`fce` 分支）
 
-除下表所列自研模块与最小必要注册点外，不无故重构上游核心代码，以降低后续拉取 `upstream/main` 时的合并冲突：
+除下表所列自研模块与最小必要注册点外，不无故重构上游核心代码，以降低后续拉取 `upstream/main` 变基时的冲突：
 
 | 文件 | 变更性质 | 内容 |
 |---|---|---|
