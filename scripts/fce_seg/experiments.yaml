@@ -1,0 +1,51 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+# CLI overrides are frozen into the batch snapshot before training.
+train:
+  epochs: 200
+  imgsz: 1280
+  batch: 8
+  workers: 8
+  optimizer: AdamW
+  lr0: 0.001
+  lrf: 0.01
+  cos_lr: true
+  warmup_epochs: 5.0
+  weight_decay: 0.0005
+  nbs: 16
+  patience: 0
+  amp: true
+  deterministic: true
+  cache: false
+  mask_ratio: 4
+  save: true
+  save_period: 25
+  plots: true
+  val: true
+  hsv_h: 0.01
+  hsv_s: 0.2
+  hsv_v: 0.0
+  degrees: 5.0
+  translate: 0.05
+  scale: 0.15
+  shear: 0.0
+  perspective: 0.0
+  fliplr: 0.0
+  flipud: 0.0
+  mosaic: 0.4
+  close_mosaic: 20
+  mixup: 0.0
+  cutmix: 0.0
+  copy_paste: 0.0
+
+# [model, pixel corruption]. Same HSV and geometry even for 'none'.
+experiments:
+  E01: [yolo11m-seg, none]
+  E02: [yolo11m-seg, all]
+  E03: [yolo11m-fce-seg, none]
+  E04: [yolo11m-fce-seg, lowlight]
+  E05: [yolo11m-fce-seg, radiation]
+  E06: [yolo11m-fce-seg, all]
+  E07: [yolo11s-seg, all]
+  E08: [yolo11s-fce-seg, all]
+seeds: [42, 123, 2026]
+repeat: [E01, E02, E03, E06]

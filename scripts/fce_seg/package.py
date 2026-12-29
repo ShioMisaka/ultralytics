@@ -1,0 +1,494 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Summarize a local FCE segmentation batch and archive its selected artifacts."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import tarfile
+from collections import Counter, defaultdict
+from io import BytesIO
+from itertools import count
+from pathlib import Path
+from statistics import mean, stdev
+from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
+
+SPLITS = ("val", "test")
+DIMENSIONS = ("experiment", "model", "fce_augment", "scale", "seed")
+META = ("task", "split", *DIMENSIONS, "status", "seconds")
+WEIGHTS = {"best.pt", "best_mask.pt", "last.pt"}
+RESULT_SUFFIXES = {
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".xlsx",
+    ".yaml",
+    ".yml",
+    ".log",
+    ".txt",
+    ".md",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".svg",
+    ".pdf",
+    ".html",
+}
+RESULT_DIRS = {"experiments", "reproducibility", "reports", "figures", "plots", "logs"}
+EXCLUDED = {
+    "_work",
+    "cache",
+    "caches",
+    "tmp",
+    "temp",
+    "data",
+    "dataset",
+    "datasets",
+    "images",
+    "labels",
+    "annotations",
+    "checkpoints",
+}
+MAX_RESULT_BYTES = 32 * 1024**2  # Bound result artifacts; selected weights are exempt.
+MANIFEST = "MANIFEST.sha256"
+WEIGHT_INDEX = "weights_index.json"
+
+
+def _visible(path: Path):
+    """Return lstat metadata only for visible, non-linked paths."""
+    name = path.name
+    if not name or name.startswith((".", "~")) or name.endswith((".", " ", "~")):
+        return None
+    if any(ord(c) < 32 or c in '\\:<>"|?*' for c in name):
+        return None
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    attrs = getattr(info, "st_file_attributes", 0)
+    hidden_or_reparse = stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if stat.S_ISLNK(info.st_mode) or attrs & hidden_or_reparse:
+        return None
+    return info
+
+
+def _local_file(run: Path, *parts: str) -> Path | None:
+    """Find a regular file without traversing links or hidden directories inside the run."""
+    path = run
+    for part in parts[:-1]:
+        path /= part
+        info = _visible(path)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return None
+    path /= parts[-1]
+    info = _visible(path)
+    return path if info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+
+
+def _status(run: Path) -> tuple[str, dict]:
+    """Read batch identity and validate the user-supplied names used as path components."""
+    info = _visible(run)
+    if not info or not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(run)
+    status = _local_file(run, "status.json")
+    if status is None:
+        raise FileNotFoundError(run / "status.json")
+    try:
+        data = json.loads(status.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Unreadable batch status: {status}") from exc
+    batch, tasks = data["batch_id"], data["tasks"]
+    safe_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+    if not isinstance(batch, str) or not safe_name.fullmatch(batch) or batch.endswith("."):
+        raise ValueError(f"Invalid batch_id: {batch!r}")
+    if not isinstance(tasks, dict) or any(
+        not safe_name.fullmatch(task) or task.endswith(".") or not isinstance(meta, dict)
+        for task, meta in tasks.items()
+    ):
+        raise ValueError("status.json contains invalid task names or metadata")
+    return batch, tasks
+
+
+def _dump(data) -> str:
+    """Serialize a machine-readable report without nonstandard JSON numbers."""
+    return json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def _run_summary(batch: str, tasks: dict) -> str:
+    """Render status counts and a readable per-task inventory."""
+    counts = Counter(str(meta.get("status", "UNKNOWN")) for meta in tasks.values())
+    lines = [f"Batch: {batch}", f"Tasks: {len(tasks)}", *(f"{key}: {counts[key]}" for key in sorted(counts)), ""]
+    for task, meta in sorted(tasks.items()):
+        seconds = meta.get("seconds")
+        elapsed = f" ({seconds:g} s)" if isinstance(seconds, (int, float)) else ""
+        lines.append(f"{task}: {meta.get('status', 'UNKNOWN')}{elapsed}")
+    lines.extend(("", "Comparisons use completed tasks only; validation and test are reported separately."))
+    return "\n".join(lines) + "\n"
+
+
+def _cell(value):
+    """Keep scalar metrics; treat non-finite values as missing."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value if value is None or isinstance(value, (str, int, float)) else _dump(value).strip()
+
+
+def _collect(run: Path, tasks: dict) -> tuple[list[dict], list[dict]]:
+    """Read split metrics and scenario rows while preserving status for incomplete tasks."""
+    rows, scenarios = [], []
+    for task, meta in sorted(tasks.items()):
+        base = {key: _cell(meta.get(key)) for key in (*DIMENSIONS, "status", "seconds")}
+        base["status"] = base["status"] or "UNKNOWN"
+        scale = re.search(
+            r"(?:y(?:olo)?\d+(?:[-_](?:fce|bifpn|seg))?[-_]?|rtdetr[-_]?)([nslmxt])(?=[_.-]|$)",
+            f"{task} {base['model']}",
+            re.IGNORECASE,
+        )
+        if not base["scale"] and scale:
+            base["scale"] = scale[1].lower()
+        has_metrics = False
+        for split in SPLITS:
+            context = {"task": task, "split": split, **base}
+            metrics = _local_file(run, "experiments", task, split, "metrics.json")
+            if metrics is not None:
+                try:
+                    values = json.loads(metrics.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    if base["status"] == "COMPLETED":
+                        raise
+                    continue  # An interrupted worker may have left a partial metrics file.
+                rows.append({**{key: _cell(value) for key, value in values.items()}, **context})
+                has_metrics = True
+            robustness = _local_file(run, "experiments", task, split, "robustness.csv")
+            if robustness is not None:
+                with robustness.open(encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    if "scenario" not in (reader.fieldnames or ()):
+                        if base["status"] != "COMPLETED":
+                            continue
+                        raise ValueError(f"Missing scenario column: {robustness}")
+                    scenarios.extend(
+                        {
+                            **{key: _csv_value(value) for key, value in row.items() if key and key != "scenario"},
+                            **context,
+                            "scenario": row["scenario"],
+                        }
+                        for row in reader
+                        if row.get("scenario")
+                    )
+        if not has_metrics:
+            rows.append({"task": task, "split": None, **base})
+    return rows, scenarios
+
+
+def _csv_value(value: str | None):
+    """Keep robustness metrics numeric in Excel without changing scenario labels."""
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            return _cell(float(value))
+        except ValueError:
+            return value
+
+
+def _comparisons(rows: list[dict]) -> list[dict]:
+    """Calculate per-split counts, means and sample standard deviations."""
+    groups = defaultdict(list)
+    for row in rows:
+        if row["status"] != "COMPLETED" or row["split"] not in SPLITS:
+            continue
+        # Never pool different architectures, losses or augmentations into a reported seed mean.
+        for key, value in row.items():
+            if key not in META and type(value) in (int, float):
+                groups[row["split"], "experiment", str(row["experiment"]), key].append(value)
+    return [
+        {
+            "split": split,
+            "group": group,
+            "value": value,
+            "metric": key,
+            "n": len(samples),
+            "mean": mean(samples),
+            "std": stdev(samples) if len(samples) > 1 else None,
+        }
+        for (split, group, value, key), samples in sorted(groups.items())
+    ]
+
+
+def _table(path: Path, rows: list[dict], first: tuple[str, ...]) -> tuple[str, ...]:
+    """Write a CSV with stable leading columns and all remaining observed fields."""
+    fields = (*first, *sorted({k for row in rows for k in row if k is not None} - set(first)))
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return fields
+
+
+def _chart(path: Path, split: str, comparisons: list[dict]) -> None:
+    """Draw a standalone per-experiment mask mAP comparison without plotting dependencies."""
+    values = [r for r in comparisons if (r["split"], r["group"], r["metric"]) == (split, "experiment", "mask_map")]
+    height = max(90, len(values) * 28 + 58)
+    max_value = max(1, *(r["mean"] for r in values)) if values else 1
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="700" height="{height}" viewBox="0 0 700 {height}">',
+        '<rect width="100%" height="100%" fill="white"/>',
+        '<g font-family="sans-serif" font-size="14" fill="#172941">',
+        f'<text x="12" y="25" font-weight="bold">{split}: mean mask_map by experiment</text>',
+    ]
+    for i, row in enumerate(values):
+        y = 44 + i * 28
+        width = max(0, row["mean"]) / max_value * 390
+        svg.extend(
+            (
+                f'<text x="12" y="{y + 14}">{escape(row["value"])}</text>',
+                f'<rect x="150" y="{y}" width="{width:.2f}" height="17" fill="#3274a1"/>',
+                f'<text x="{155 + width:.2f}" y="{y + 14}">{row["mean"]:.4f} (n={row["n"]})</text>',
+            )
+        )
+    if not values:
+        svg.append('<text x="12" y="60">No completed metrics</text>')
+    path.write_text("\n".join([*svg, "</g></svg>"]), encoding="utf-8")
+
+
+def summarize(run: Path) -> None:
+    """Write batch tables, split comparisons, basic plots and a readable status report.
+
+    Args:
+        run (Path): Batch directory containing status.json and the experiments tree.
+
+    Raises:
+        RuntimeError: openpyxl is unavailable; no outputs are written.
+    """
+    try:
+        from openpyxl import Workbook
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError(
+            "summary.xlsx requires openpyxl; install it in the Python environment running summarize."
+        ) from exc
+
+    run = Path(os.path.abspath(run))
+    batch, tasks = _status(run)
+    rows, robustness = _collect(run, tasks)
+    comparison = _comparisons(rows)
+    tables = {
+        "summary": (rows, META),
+        "comparison": (comparison, ("split", "group", "value", "metric", "n", "mean", "std")),
+        "robustness": (robustness, (*META, "scenario")),
+    }
+    with TemporaryDirectory(prefix=".fce-summary-", dir=run) as directory:
+        stage = Path(directory)
+        book = Workbook()
+        del book["Sheet"]
+        for name, (records, first) in tables.items():
+            fields = _table(stage / f"{name}.csv", records, first)
+            sheet = book.create_sheet(name)
+            sheet.append(fields)
+            for row in records:
+                sheet.append([row.get(key) for key in fields])
+            for column in sheet.iter_cols():
+                for cell in column:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"
+                sheet.column_dimensions[get_column_letter(column[0].column)].width = min(
+                    48, max(12, *(len(str(cell.value)) + 2 for cell in column if cell.value is not None))
+                )
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+        book.save(stage / "summary.xlsx")
+        # Matched-seed views for the primary contrasts, distinct from the across-seed mean above.
+        for filename, experiments in (
+            ("model_comparison", {"E01", "E02", "E03", "E06"}),
+            ("augmentation_ablation", {"E03", "E04", "E05", "E06"}),
+            ("scale_comparison", {"E02", "E06", "E07", "E08"}),
+        ):
+            view = [
+                row
+                for row in rows
+                if row["experiment"] in experiments and row["status"] == "COMPLETED" and row["seed"] == 42
+            ]
+            _table(stage / f"{filename}.csv", view, META)
+        (stage / "summary.json").write_text(_dump({"batch_id": batch, "rows": rows}), encoding="utf-8")
+        (stage / "RUN_SUMMARY.txt").write_text(_run_summary(batch, tasks), encoding="utf-8")
+        for split in SPLITS:
+            _chart(stage / f"comparison_{split}.svg", split, comparison)
+        for path in sorted(stage.iterdir()):
+            path.replace(run / path.name)
+
+
+def _artifacts(run: Path, dest: Path, tasks: dict) -> tuple[list[Path], list[Path]]:
+    """Select result artifacts and approved checkpoint paths, in stable order."""
+    results, weights = [], []
+    for root, dirs, files in os.walk(run):
+        folder = Path(root)
+        parts = folder.relative_to(run).parts
+        allowed = RESULT_DIRS if not parts else tasks if parts == ("experiments",) else None
+        dirs[:] = sorted(
+            name for name in dirs if (allowed is None or name in allowed) and _result_directory(folder / name, dest)
+        )
+        for name in sorted(files):
+            if name in {MANIFEST, WEIGHT_INDEX} or name.endswith("_RUN_SUMMARY.txt") or _temporary(name):
+                continue
+            file = folder / name
+            info = _visible(file)
+            if not info or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            if len(parts) == 3 and parts[0] == "experiments" and parts[2] == "weights" and name in WEIGHTS:
+                weights.append(file)
+            elif "weights" not in parts and file.suffix.lower() in RESULT_SUFFIXES and info.st_size <= MAX_RESULT_BYTES:
+                results.append(file)
+    return results, weights
+
+
+def _result_directory(path: Path, dest: Path) -> bool:
+    """Decide whether to walk an artifact directory."""
+    return (
+        path != dest and path.name.lower() not in EXCLUDED and not _temporary(path.name) and _visible(path) is not None
+    )
+
+
+def _temporary(name: str) -> bool:
+    """Identify cache and temporary names, including double extensions."""
+    return bool(set(re.split(r"[._-]", name.lower())) & {"cache", "tmp", "temp", "part", "partial", "bak", "swp"})
+
+
+def _digest(stream) -> tuple[str, int]:
+    """Hash a stream and count its bytes."""
+    sha, size = hashlib.sha256(), 0
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        sha.update(block)
+        size += len(block)
+    return sha.hexdigest(), size
+
+
+def _verify_tar(path: Path, expected: dict[str, tuple[str, int]]) -> None:
+    """Re-read all members sequentially without extracting files."""
+    actual = {}
+    with tarfile.open(path, "r|gz") as archive:
+        for entry in archive:
+            stream = archive.extractfile(entry)
+            if stream is None or not entry.isfile() or entry.name in actual:
+                raise ValueError(f"Unexpected archive member: {entry.name}")
+            with stream:
+                actual[entry.name] = _digest(stream)
+    if actual != expected:
+        raise ValueError(f"Archive member verification failed: {path}")
+
+
+def _make_tar(path: Path, run: Path, results: list[Path], weights: list[Path], tasks: dict, index: bool) -> None:
+    """Build one gzip tarball with an internal manifest and optional weight index."""
+    expected, checkpoints = {}, []
+    with tarfile.open(path, "w:gz", compresslevel=3) as archive:
+
+        def add_payload(name, payload):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(payload)
+            archive.addfile(entry, BytesIO(payload))
+            expected[name] = (hashlib.sha256(payload).hexdigest(), len(payload))
+
+        for file in [*results, *weights]:
+            relative = file.relative_to(run)
+            name = relative.as_posix()
+            source = _local_file(run, *relative.parts)
+            if source is None:
+                raise OSError(f"Run artifact disappeared or became a link: {file}")
+            with source.open("rb") as stream:
+                digest, size = _digest(stream)
+            archive.add(source, arcname=name, recursive=False)
+            expected[name] = (digest, size)
+            if relative.parts[-1] in WEIGHTS:
+                task = relative.parts[1]
+                checkpoints.append(
+                    {
+                        "task": task,
+                        "status": tasks[task].get("status"),
+                        "path": name,
+                        "bytes": size,
+                        "sha256": digest,
+                    }
+                )
+        if index:
+            add_payload(WEIGHT_INDEX, _dump(checkpoints).encode("utf-8"))
+        manifest = "".join(f"{expected[name][0]}  {name}\n" for name in sorted(expected)).encode("utf-8")
+        add_payload(MANIFEST, manifest)
+    _verify_tar(path, expected)
+
+
+def _publish(stage: Path, dest: Path) -> None:
+    """Atomically publish verified files without exposing placeholders or clobbering existing files."""
+    published = []
+    try:
+        for source in sorted(stage.iterdir()):
+            path = dest / source.name
+            # Windows rename refuses existing targets; a same-filesystem link does so on POSIX.
+            if os.name == "nt":
+                source.rename(path)
+            else:
+                os.link(source, path)
+            published.append(path)
+    except BaseException:
+        for path in published:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _output_names(dest: Path, batch: str, mode: str, kinds: tuple[str, ...]) -> tuple[list[str], str]:
+    """Choose one batch revision for all outputs, avoiding existing files and links."""
+    for revision in count(1):
+        stem = f"{batch}_r{revision:02d}" if revision > 1 else batch
+        archives = [f"{stem}_{kind}.tar.gz" for kind in kinds]
+        summary = f"{stem}_{mode}_RUN_SUMMARY.txt"
+        if not any(os.path.lexists(dest / name) for name in [*archives, *(f"{z}.sha256" for z in archives), summary]):
+            return archives, summary
+    raise AssertionError("unreachable")
+
+
+def package(run: Path, dest: Path, mode: str) -> list[Path]:
+    """Archive existing run artifacts; call summarize first to include its reports.
+
+    Args:
+        run (Path): Batch directory containing status.json and the experiments tree.
+        dest (Path): Destination directory. Collisions create a new revision rather than overwrite files.
+        mode (str): ``split`` for two tarballs, ``results`` or ``weights`` for one, ``all`` for one combined archive.
+
+    Returns:
+        (list[Path]): Published archives in results-before-weights order. Sidecars are written but not returned.
+    """
+    if mode not in {"split", "results", "weights", "all"}:
+        raise ValueError(f"Unknown package mode: {mode!r}")
+    run, dest = Path(os.path.abspath(run)), dest.resolve()
+    batch, tasks = _status(run)
+    run = run.resolve()  # Normalize Windows short paths after checking the root is not a link.
+    results, weights = _artifacts(run, dest, tasks)
+    kinds = ("results", "weights") if mode == "split" else (mode,)
+    dest.mkdir(parents=True, exist_ok=True)
+    names, summary = _output_names(dest, batch, mode, kinds)
+    with TemporaryDirectory(prefix=".fce-package-", dir=dest) as directory:
+        stage = Path(directory)
+        for kind, name in zip(kinds, names):
+            path = stage / name
+            _make_tar(
+                path,
+                run,
+                results if kind != "weights" else [],
+                weights if kind != "results" else [],
+                tasks,
+                index=kind != "results",
+            )
+            with path.open("rb") as stream:
+                digest, _ = _digest(stream)
+            path.with_suffix(".gz.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")
+        (stage / summary).write_text(_run_summary(batch, tasks), encoding="utf-8")
+        _publish(stage, dest)
+    return [dest / name for name in names]
