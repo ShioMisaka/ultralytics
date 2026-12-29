@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.fce_seg.pretrained import FCETrainer
+from scripts.fce_seg.pretrained import FCETrainer, validate_sources
 from ultralytics import YOLO
 from ultralytics.cfg import get_cfg
 from ultralytics.nn.tasks import SegmentationModel
@@ -252,6 +252,20 @@ class TestFCEPretrained(unittest.TestCase):
         self.assertEqual(len((folder / "results.csv").read_text().splitlines()), 3)
         saved = torch.load(folder / "weights/best_mask.pt", map_location="cpu", weights_only=False)
         self.assertIsNone(saved["model"].model[5]._last_output)
+
+    def test_legacy_official_upsample_metadata(self):
+        """Accept the 8.2.100 Upsample size spelling but still reject changes to its scale factor."""
+        source = YOLO("yolo11s-seg.yaml")
+        head = cast(dict[str, Any], cast(SegmentationModel, source.model).yaml)["head"]
+        for row in (head[0], head[3]):
+            row[3][0] = "None"
+        checkpoint = self.tmp / "yolo11s-seg.pt"
+        source.save(checkpoint)
+        validate_sources(self.tmp, {checkpoint.name})
+        head[3][3][1] = 4
+        source.save(checkpoint)
+        with self.assertRaisesRegex(ValueError, "yolo11-seg.yaml architecture"):
+            validate_sources(self.tmp, {checkpoint.name})
 
     def test_reject_incompatible_checkpoints(self):
         """Reject an official-shaped checkpoint at another scale or on a resume path."""

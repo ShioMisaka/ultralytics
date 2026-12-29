@@ -37,9 +37,16 @@ def _validate_model(model: SegmentationModel, config: str) -> str:
     scales = cfg.get("scales") or {}
     scale = cfg.get("scale") or next(iter(scales), None)
     rows = expected["backbone"] + expected["head"]
+    # Official YOLO11 checkpoints from 8.2.100 store Upsample.size as the string "None".
+    # parse_model resolves it to None; normalize only this argument without mutating the checkpoint.
+    head = deepcopy(cfg.get("head") or [])
+    for row in head:
+        if row == [-1, 1, "nn.Upsample", ["None", 2, "nearest"]]:
+            row[3][0] = None
     if (
         not isinstance(layers, nn.Sequential)
-        or any(cfg.get(part) != expected[part] for part in ("backbone", "head"))
+        or cfg.get("backbone") != expected["backbone"]
+        or head != expected["head"]
         or not isinstance(scale, str)
         or scale not in expected["scales"]
         or scales.get(scale) != expected["scales"][scale]
