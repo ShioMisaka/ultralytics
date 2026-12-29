@@ -1,0 +1,210 @@
+# Ultralytics AGPL-3.0 License - https://ultralytics.com/license
+"""Train YOLO11-FCE-seg from a local YOLO11-seg checkpoint, or resume without remapping."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, cast
+
+from torch import Tensor, nn
+
+from ultralytics.models.yolo.segment import SegmentationTrainer
+from ultralytics.nn.modules import BiCoordCrossAtt, C3k2, Conv, Segment
+from ultralytics.nn.tasks import SegmentationModel, load_checkpoint
+from ultralytics.utils import LOGGER, RANK, ROOT, YAML
+from ultralytics.utils.ops import make_divisible
+
+_CFG_DIR = ROOT / "cfg" / "models" / "11"
+_STANDARD = "yolo11-seg.yaml"
+_FCE = "yolo11-fce-seg.yaml"
+
+
+def _local_checkpoint(value: str | Path) -> Path:
+    """Require an existing local .pt file before entering Ultralytics' checkpoint loader."""
+    path = Path(value).resolve()
+    if path.suffix.lower() != ".pt" or not path.is_file():
+        raise FileNotFoundError(f"Expected an existing local .pt checkpoint, got {value!r}")
+    return path
+
+
+def _validate_model(model: SegmentationModel, config: str) -> str:
+    """Check the checkpoint graph and scaling configuration against the local model YAML."""
+    expected = YAML.load(str(_CFG_DIR / config))
+    cfg = getattr(model, "yaml", {})
+    layers = model.model
+    scales = cfg.get("scales") or {}
+    scale = cfg.get("scale") or next(iter(scales), None)
+    rows = expected["backbone"] + expected["head"]
+    if (
+        not isinstance(layers, nn.Sequential)
+        or any(cfg.get(part) != expected[part] for part in ("backbone", "head"))
+        or not isinstance(scale, str)
+        or scale not in expected["scales"]
+        or scales.get(scale) != expected["scales"][scale]
+        or cfg.get("activation")
+        or cfg.get("reg_max", 16) != 16
+        or cfg.get("end2end")
+        or len(layers) != len(rows)
+        or any(
+            type(layer).__name__ != row[2].rsplit(".", 1)[-1] or getattr(layer, "f", None) != row[0]
+            for layer, row in zip(layers, rows)
+        )
+    ):
+        raise ValueError(f"Expected the {config} architecture, got {cfg.get('yaml_file', type(model).__name__)}")
+    depth, width, max_channels = expected["scales"][scale]
+    stem, c3k = cast(Conv, layers[0]), cast(C3k2, layers[2])
+    width_ok = stem.conv.out_channels == make_divisible(min(64, max_channels) * width, 8)
+    depth_ok = len(c3k.m) == max(round(2 * depth), 1)
+    if not (width_ok and depth_ok):
+        raise ValueError(f"Checkpoint modules do not match the declared {config} scale ({scale})")
+    return scale
+
+
+def validate_sources(directory: Path, names: set[str]) -> None:
+    """Reject missing, renamed, fused or incompatible source models before launching any job."""
+    for name in sorted(names):
+        model, _ = load_checkpoint(str(_local_checkpoint(directory / name)))
+        if not isinstance(model, SegmentationModel) or model.is_fused() or len(model.names) != 80:
+            raise ValueError(f"Expected an unfused COCO segmentation checkpoint: {name}")
+        scale = _validate_model(model, _STANDARD)
+        if name != f"yolo11{scale}-seg.pt":
+            raise ValueError(f"Unexpected scale {scale} for {name}")
+
+
+def _remap_state(source: SegmentationModel, target: SegmentationModel) -> dict[str, Any]:
+    """Copy only corresponding layer state; leave FCE additions and changed projections initialized."""
+    src_layers, dst_layers = cast(nn.Sequential, source.model), cast(nn.Sequential, target.model)
+    copied: dict[str, Tensor] = {}
+    skipped = []
+    skipped_layers: list[tuple[int | None, int, str]] = [(None, i, "fce_attention") for i in (5, 8)]
+    for i, src_layer in enumerate(src_layers):
+        j = i if i <= 4 else i + 1 if i <= 6 else i + 2
+        dst_layer = dst_layers[j]
+        if type(src_layer) is not type(dst_layer):  # Standard Concat -> FCE BiFPN, not interchangeable.
+            skipped_layers.append((i, j, "concat_replaced_by_bifpn"))
+            continue
+
+        src, dst = src_layer.state_dict(), dst_layer.state_dict()
+        new_norms = tuple(
+            name.removesuffix("conv.weight") + "bn."
+            for name, tensor in src.items()
+            if name.endswith("conv.weight") and name in dst and tensor.shape != dst[name].shape
+        )
+        for name in sorted(src.keys() | dst.keys()):
+            src_key = f"model.{i}.{name}" if name in src else None
+            dst_key = f"model.{j}.{name}" if name in dst else None
+            if src_key is None or dst_key is None:
+                reason = "missing_in_source" if src_key is None else "missing_in_target"
+            elif i == 23 and name.startswith(("cv3.0.2.", "cv3.1.2.", "cv3.2.2.")):
+                reason = "class_logits"  # COCO class indices must not initialize custom class logits.
+            elif src[name].shape != dst[name].shape:
+                reason = "shape_mismatch"
+            elif name.startswith(new_norms):
+                reason = "paired_with_incompatible_conv"  # Do not reuse BN state of a replaced projection.
+            else:
+                copied[dst_key] = src[name]
+                continue
+            skipped.append(
+                {
+                    "source": src_key,
+                    "target": dst_key,
+                    "source_shape": list(src[name].shape) if src_key else None,
+                    "target_shape": list(dst[name].shape) if dst_key else None,
+                    "reason": reason,
+                }
+            )
+
+    for _, j, reason in skipped_layers:
+        skipped.extend(
+            {"source": None, "target": f"model.{j}.{name}", "target_shape": list(tensor.shape), "reason": reason}
+            for name, tensor in dst_layers[j].state_dict().items()
+        )
+    target.load_state_dict(copied, strict=False)
+    return {
+        "transferred": len(copied),
+        "target_tensors": len(target.state_dict()),
+        "skipped": skipped,
+        "skipped_layers": [{"source": i, "target": j, "reason": reason} for i, j, reason in skipped_layers],
+    }
+
+
+class FCETrainer(SegmentationTrainer):
+    """Initialize YOLO11-FCE-seg using the same-scale standard 80-class model or an exact FCE checkpoint."""
+
+    def save_model(self):
+        """Do not serialize last-batch visualization tensors into the EMA model checkpoint."""
+        if self.ema is None:
+            raise RuntimeError("Missing EMA model during checkpoint save")
+        cached = []
+        for layer in self.ema.ema.modules():
+            if isinstance(layer, BiCoordCrossAtt):
+                for key in ("_last_attn_h", "_last_attn_w", "_last_gate_map", "_last_output"):
+                    cached.append((layer, key, getattr(layer, key)))
+                    setattr(layer, key, None)
+        try:
+            return super().save_model()
+        finally:
+            for layer, key, value in cached:
+                setattr(layer, key, value)
+
+    def check_resume(self, overrides):
+        """Resolve local paths; a missing explicit resume path must not fall back to the latest run."""
+        if isinstance(self.args.resume, (str, Path)) and self.args.resume:
+            self.args.resume = str(_local_checkpoint(self.args.resume))
+        elif not self.args.resume and isinstance(self.args.pretrained, (str, Path)):
+            self.args.pretrained = str(_local_checkpoint(self.args.pretrained))
+        super().check_resume(overrides)
+
+    def get_model(self, cfg=None, weights=None, verbose=True):
+        """Build the dataset-sized FCE model, then select remapped or exact weight loading.
+
+        Args:
+            cfg (dict | str): Target FCE model configuration.
+            weights (SegmentationModel, optional): Loaded checkpoint model resolved by the upstream trainer.
+            verbose (bool): Whether to print the rebuilt model summary.
+        """
+        model = super().get_model(cfg=deepcopy(cfg), verbose=verbose)
+        scale = _validate_model(model, _FCE)
+        if weights is None:
+            if self.resume:
+                raise ValueError("Resuming requires a YOLO11-FCE-seg checkpoint")
+            return model
+
+        if not isinstance(weights, SegmentationModel):
+            raise TypeError("Expected a YOLO11 segmentation checkpoint")
+        source_cfg = getattr(weights, "yaml", {})
+        is_fce = self.resume or any(row[2] == "BiCoordCrossAtt" for row in source_cfg.get("backbone", []))
+        source_scale = _validate_model(weights, _FCE if is_fce else _STANDARD)
+        if source_scale != scale:
+            raise ValueError(f"Expected same-scale checkpoint weights ({scale}), got scale {source_scale}")
+        source_nc = cast(Segment, cast(nn.Sequential, weights.model)[-1]).nc
+        target_nc = self.data["nc"]
+        model.pt_path = getattr(weights, "pt_path", None)
+        report: dict[str, Any]
+        if is_fce:
+            if source_nc != target_nc:
+                raise ValueError("FCE checkpoint must match the target number of classes for exact loading")
+            model.load_state_dict(weights.state_dict(), strict=True)
+            if self.resume:  # Keep the original initialization report, and let BaseTrainer restore training state.
+                return model
+            count = len(model.state_dict())
+            report = {
+                "mode": "fce_checkpoint",
+                "transferred": count,
+                "target_tensors": count,
+                "skipped": [],
+                "skipped_layers": [],
+            }
+        else:
+            if source_nc != 80 or weights.is_fused():
+                raise ValueError("Expected an unfused standard YOLO11-seg checkpoint with 80 classes")
+            report = {"mode": "standard_to_fce", **_remap_state(weights, model)}
+
+        if RANK in {-1, 0}:
+            report.update(source=model.pt_path, scale=scale, source_nc=source_nc, target_nc=target_nc)
+            path = self.save_dir / "weight_transfer.json"
+            path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            LOGGER.info(f"FCE weights: loaded {report['transferred']}/{report['target_tensors']} tensors ({path})")
+        return model
