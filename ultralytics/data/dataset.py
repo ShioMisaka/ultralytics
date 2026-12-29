@@ -351,6 +351,13 @@ class YOLODataset(BaseDataset):
                 self.use_segments = bool(hyp.copy_paste or hyp.cutmix or getattr(hyp, "augmentations", None))
         else:
             transforms = Compose([LetterBox(new_shape=self.imgsz, scaleup=False)])
+        stage = getattr(hyp, "fce_augment", "none") if self.augment else "none"
+        if stage != "none":
+            from ultralytics.data.fce_augment import FCECorrupt
+
+            self._fce_corrupt = FCECorrupt(stage)  # pixel-only, applied per source image before Mosaic
+        else:
+            self._fce_corrupt = None
         transforms.append(
             self.format_class(
                 bbox_format="xywh",
@@ -457,6 +464,8 @@ class YOLODataset(BaseDataset):
             h, w = label["ori_shape"]
             instances.normalize(w, h)
         label["instances"] = instances
+        if getattr(self, "_fce_corrupt", None) is not None:
+            label = self._fce_corrupt(label)
         return label
 
     @staticmethod
