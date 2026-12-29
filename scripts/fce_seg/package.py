@@ -309,9 +309,9 @@ def summarize(run: Path) -> None:
         book.save(stage / "summary.xlsx")
         # Matched-seed views for the primary contrasts, distinct from the across-seed mean above.
         for filename, experiments in (
-            ("model_comparison", {"E01", "E02", "E03", "E06"}),
+            ("model_comparison", {"E01", "E02", "E03", "E06", "E09", "E10"}),
             ("augmentation_ablation", {"E03", "E04", "E05", "E06"}),
-            ("scale_comparison", {"E02", "E06", "E07", "E08"}),
+            ("scale_comparison", {"E02", "E06", "E07", "E08", "E10", "E11"}),
         ):
             view = [
                 row

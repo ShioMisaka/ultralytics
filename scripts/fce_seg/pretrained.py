@@ -16,7 +16,8 @@ from ultralytics.nn.tasks import SegmentationModel, load_checkpoint
 from ultralytics.utils import LOGGER, RANK, ROOT, YAML
 from ultralytics.utils.ops import make_divisible
 
-_CFG_DIR = ROOT / "cfg" / "models" / "11"
+_CFG_DIR = ROOT / "cfg" / "models"
+_YOLO26 = "yolo26-seg.yaml"
 _STANDARD = "yolo11-seg.yaml"
 _FCE = "yolo11-fce-seg.yaml"
 
@@ -31,13 +32,14 @@ def _local_checkpoint(value: str | Path) -> Path:
 
 def _validate_model(model: SegmentationModel, config: str) -> str:
     """Check the checkpoint graph and scaling configuration against the local model YAML."""
-    expected = YAML.load(str(_CFG_DIR / config))
+    family = "26" if config == _YOLO26 else "11"
+    expected = YAML.load(str(_CFG_DIR / family / config))
     cfg = getattr(model, "yaml", {})
     layers = model.model
     scales = cfg.get("scales") or {}
     scale = cfg.get("scale") or next(iter(scales), None)
     rows = expected["backbone"] + expected["head"]
-    # Official YOLO11 checkpoints from 8.2.100 store Upsample.size as the string "None".
+    # Official YOLO11 and YOLO26 checkpoints can store Upsample.size as the string "None".
     # parse_model resolves it to None; normalize only this argument without mutating the checkpoint.
     head = deepcopy(cfg.get("head") or [])
     for row in head:
@@ -51,8 +53,8 @@ def _validate_model(model: SegmentationModel, config: str) -> str:
         or scale not in expected["scales"]
         or scales.get(scale) != expected["scales"][scale]
         or cfg.get("activation")
-        or cfg.get("reg_max", 16) != 16
-        or cfg.get("end2end")
+        or cfg.get("reg_max", 16) != expected.get("reg_max", 16)
+        or bool(cfg.get("end2end")) != bool(expected.get("end2end"))
         or len(layers) != len(rows)
         or any(
             type(layer).__name__ != row[2].rsplit(".", 1)[-1] or getattr(layer, "f", None) != row[0]
@@ -75,8 +77,15 @@ def validate_sources(directory: Path, names: set[str]) -> None:
         model, _ = load_checkpoint(str(_local_checkpoint(directory / name)))
         if not isinstance(model, SegmentationModel) or model.is_fused() or len(model.names) != 80:
             raise ValueError(f"Expected an unfused COCO segmentation checkpoint: {name}")
-        scale = _validate_model(model, _STANDARD)
-        if name != f"yolo11{scale}-seg.pt":
+        family = "yolo26" if name.startswith("yolo26") else "yolo11"
+        scale = _validate_model(model, _YOLO26 if family == "yolo26" else _STANDARD)
+        head = cast(nn.Sequential, model.model)[-1]
+        if family == "yolo26" and (
+            head.reg_max != 1
+            or any(getattr(head, branch, None) is None for branch in ("one2one_cv2", "one2one_cv3", "one2one_cv4"))
+        ):
+            raise ValueError(f"Expected both YOLO26 segmentation heads: {name}")
+        if name != f"{family}{scale}-seg.pt":
             raise ValueError(f"Unexpected scale {scale} for {name}")
 
 

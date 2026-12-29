@@ -524,6 +524,10 @@ def _evaluate(
         model = YOLO(str(weights))
         if model.task != "segment":
             raise ValueError(f"Expected an instance-segmentation checkpoint: {weights}")
+        # This fork defaults to external NMS. Keep both val and predict on YOLO26's native one-to-one head.
+        nms_free = bool(getattr(model.model, "yaml", {}).get("end2end"))
+        if nms_free:
+            model.overrides["nms"] = False
         params = get_num_params(model.model)
         gflops = float(get_flops(model.model, imgsz)) or None  # upstream reports 0 if profiling is unavailable
         ap = _clean_val(model, data, samples, out, split, imgsz, device, batch)
@@ -564,6 +568,7 @@ def _evaluate(
         "robustness": robustness,
         "robustness_base_seed": SEED,
         "weight_bytes": weights.stat().st_size,
+        "nms_free": nms_free,
         **ap,
         **_summarize(grouped["clean"]),
         **{key: speed[key] for key in ("params", "gflops", "inference_ms", "device", "imgsz")},

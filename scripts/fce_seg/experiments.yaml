@@ -47,5 +47,7 @@ experiments:
   E06: [yolo11m-fce-seg, all]
   E07: [yolo11s-seg, all]
   E08: [yolo11s-fce-seg, all]
+  E09: [yolo26m-seg, none]
+  E10: [yolo26m-seg, all]
+  E11: [yolo26s-seg, all]
 seeds: [42, 123, 2026]
-repeat: [E01, E02, E03, E06]

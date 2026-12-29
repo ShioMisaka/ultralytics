@@ -21,6 +21,13 @@ def check_batch(trainer, expected: int):
         )
 
 
+def _validate_fp32(validator):
+    """Keep the queue's EMA forward and loss in FP32 without disabling AMP for training."""
+    if validator.training:
+        # The validator sets this from trainer.amp before on_val_start, then uses it for inputs and autocast.
+        validator.args.quantize = None
+
+
 def find_resume(weights: Path, epochs: int) -> tuple[Path, int] | None:
     """Return the newest intact local training checkpoint and number of completed epochs."""
     from ultralytics.utils.patches import torch_load
@@ -51,7 +58,8 @@ def _save_live(trainer):
         {
             "epoch": trainer.epoch,
             "state": trainer.model.state_dict(),
-            "wiou": getattr(trainer.model.criterion.bbox_loss, "_wiou_loss_mean", None),
+            # YOLO26's E2ELoss wraps two CIoU criteria and has no top-level bbox_loss.
+            "wiou": getattr(getattr(trainer.model.criterion, "bbox_loss", None), "_wiou_loss_mean", None),
         },
         tmp,
     )
@@ -167,6 +175,7 @@ def train_one(folder: Path, task: dict, config: dict, data: Path):
     model = YOLO(str(resume[0]) if resume else task["model"], task="segment")
     model.add_callback("on_train_epoch_start", partial(check_batch, expected=args["batch"]))
     model.add_callback("on_train_epoch_end", _save_live)
+    model.add_callback("on_val_start", _validate_fp32)
     model.add_callback("on_model_save", save_mask)
     if resume:
         model.add_callback("on_train_start", _restore_live)
@@ -175,6 +184,8 @@ def train_one(folder: Path, task: dict, config: dict, data: Path):
         options = {"resume": str(resume[0]), "device": args["device"]}
     else:
         options["pretrained"] = str(source)
+        if task["model"].startswith("yolo26"):
+            options["nms"] = False  # validate and select checkpoints with the native one-to-one head
     start = time.monotonic()
     model.train(trainer=FCETrainer if fce else None, data=str(data), save_dir=str(folder), augmentations=[], **options)
     trainer = model.trainer
@@ -189,6 +200,7 @@ def train_one(folder: Path, task: dict, config: dict, data: Path):
         "seconds": time.monotonic() - start,
         "peak_cuda_mb": torch.cuda.max_memory_allocated() / 2**20 if trainer.device.type == "cuda" else None,
         "amp": bool(trainer.amp),
+        "validation_precision": "fp32",
         "batch": trainer.batch_size,
         "resumed": bool(resume),
         "epochs": trainer.epoch + 1,

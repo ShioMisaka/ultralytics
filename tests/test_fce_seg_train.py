@@ -20,12 +20,30 @@ class QueueTests(unittest.TestCase):
     """Test frozen task selection and training safeguards."""
 
     def test_plan(self):
-        """All suites have unique runs and only the four core comparisons repeat."""
-        for suite, n in (("smoke", 1), ("core", 6), ("standard", 8), ("full", 16)):
+        """Full crosses all eleven comparisons with three seeds, keeping quick checks independent."""
+        for suite, n in (("smoke", 1), ("core", 6), ("standard", 11), ("full", 33)):
             plan = build_plan(suite)
             self.assertEqual(len(plan), n)
             self.assertEqual(len({(x["experiment"], x["seed"]) for x in plan.values()}), n)
-        self.assertEqual([t["seed"] for t in plan.values() if t["experiment"] == "E06"], [42, 123, 2026])
+        full = build_plan("full")
+        for i in range(1, 12):
+            self.assertEqual([t["seed"] for t in full.values() if t["experiment"] == f"E{i:02d}"], [42, 123, 2026])
+        for name in ("E09_yolo26m_seg_none_seed42", "E10_yolo26m_seg_all_seed123", "E11_yolo26s_seg_all_seed2026"):
+            self.assertEqual(full[name]["source"], name.split("_")[1] + "-seg.pt")
+            self.assertEqual(full[name]["iou_type"], "CIoU")
+
+    def test_preflight_both_families(self):
+        """Check the two largest paths before training, without launching any test-set evaluation."""
+        with tempfile.TemporaryDirectory() as tmp, patch("scripts.fce_seg.train._launch") as launch:
+            run = Path(tmp)
+            (run / "_work").mkdir()
+            (run / "_work/data.yaml").touch()
+            state = {"tasks": build_plan("full")}
+            launch.side_effect = [None, OSError("preflight OOM")]
+            with self.assertRaisesRegex(OSError, "preflight OOM"):
+                _queue(run, {"suite": "full", "train": {}, "test": True}, state)
+            self.assertEqual([c.args[1][:3] for c in launch.call_args_list], ["E06", "E10"])
+            self.assertFalse(state.get("smoke_passed"))
 
     def test_grouping(self):
         """Do not split matching frames, near duplicates, or the unpaired square's trajectory."""

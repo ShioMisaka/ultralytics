@@ -191,10 +191,8 @@ class TestFCEPretrained(unittest.TestCase):
         self.assertEqual(report_path.read_bytes(), report_bytes)
         self.assertTrue((self.tmp / "train" / "weights" / "epoch1.pt").is_file())
 
-    def test_queue_interrupt_before_mask_save(self):
-        """Recover the missing mask selection and the actual pre-EMA weights after an interrupted save."""
-        from scripts.fce_seg.worker import train_one
-
+    def _queue_fixture(self):
+        """Create a two-image, two-epoch CPU run for checkpoint recovery tests."""
         data = self.tmp / "data.yaml"
         YAML.save(str(data), {"path": str(self.tmp), "train": "images", "val": "images", "names": ["a", "b"]})
         for part in ("images", "labels"):
@@ -202,15 +200,6 @@ class TestFCEPretrained(unittest.TestCase):
         for i in range(2):
             Image.new("RGB", (64, 64), (20 + 100 * i, 130, 200)).save(self.tmp / f"images/{i}.png")
             (self.tmp / f"labels/{i}.txt").write_text(f"{i} 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75\n")
-        folder = self.tmp / "experiments/mini"
-        task = {
-            "model": "yolo11n-fce-seg.yaml",
-            "source": "base.pt",
-            "seed": 42,
-            "fce_augment": "all",
-            "iou_type": "WIoU",
-        }
-        YOLO("yolo11n-seg.yaml").save(self.tmp / "base.pt")
         config = {
             "weights_dir": str(self.tmp),
             "train": {
@@ -224,6 +213,22 @@ class TestFCEPretrained(unittest.TestCase):
                 "mosaic": 0,
             },
         }
+        return self.tmp / "experiments/mini", config, data
+
+    def test_queue_interrupt_before_mask_save(self):
+        """Recover the missing mask selection and the actual pre-EMA weights after an interrupted save."""
+        from scripts.fce_seg.worker import train_one
+        from ultralytics.models.yolo.segment.val import SegmentationValidator
+
+        folder, config, data = self._queue_fixture()
+        task = {
+            "model": "yolo11n-fce-seg.yaml",
+            "source": "base.pt",
+            "seed": 42,
+            "fce_augment": "all",
+            "iou_type": "WIoU",
+        }
+        YOLO("yolo11n-seg.yaml").save(self.tmp / "base.pt")
         original = FCETrainer.run_callbacks
         expected = {}
 
@@ -234,8 +239,23 @@ class TestFCEPretrained(unittest.TestCase):
                 raise InterruptedError("simulated interruption")
             original(trainer, event)
 
-        with patch.object(FCETrainer, "run_callbacks", interrupt), self.assertRaises(InterruptedError):
+        # Simulate the CUDA AMP validator's initial choice on CPU, before the queue's callbacks run.
+        run_callbacks = SegmentationValidator.run_callbacks
+        checked = []
+
+        def check_precision(validator, event):
+            if event == "on_val_start" and validator.training:
+                validator.args.quantize = 16
+            run_callbacks(validator, event)
+            if event == "on_val_batch_start" and validator.training:
+                self.assertIsNone(validator.args.quantize)
+                checked.append(event)
+
+        validation = patch.object(SegmentationValidator, "run_callbacks", check_precision)
+        training = patch.object(FCETrainer, "run_callbacks", interrupt)
+        with validation, training, self.assertRaises(InterruptedError):
             train_one(folder, task, config, data)
+        self.assertTrue(checked)
         self.assertFalse((folder / "weights/best_mask.pt").exists())
 
         def verify(trainer, event):
@@ -252,6 +272,41 @@ class TestFCEPretrained(unittest.TestCase):
         self.assertEqual(len((folder / "results.csv").read_text().splitlines()), 3)
         saved = torch.load(folder / "weights/best_mask.pt", map_location="cpu", weights_only=False)
         self.assertIsNone(saved["model"].model[5]._last_output)
+
+    def test_yolo26_seg_source_and_resume(self):
+        """Validate the source family and restore the live weights of the native dual-head trainer."""
+        from scripts.fce_seg.worker import train_one
+        from ultralytics.models.yolo.segment.train import SegmentationTrainer
+
+        source = self.tmp / "yolo26n-seg.pt"
+        YOLO("yolo26n-seg.yaml").save(source)
+        validate_sources(self.tmp, {source.name})
+        renamed = source.rename(self.tmp / "yolo11n-seg.pt")
+        with self.assertRaises(ValueError):
+            validate_sources(self.tmp, {renamed.name})
+        renamed.rename(source)
+        folder, config, data = self._queue_fixture()
+        task = {
+            "model": "yolo26n-seg.yaml",
+            "source": source.name,
+            "seed": 42,
+            "fce_augment": "all",
+            "iou_type": "CIoU",
+        }
+        original = SegmentationTrainer.run_callbacks
+
+        def interrupt(trainer, event):
+            original(trainer, event)
+            if event == "on_model_save":
+                self.assertTrue(trainer.ema.ema.end2end)
+                raise InterruptedError("after first epoch")
+
+        with patch.object(SegmentationTrainer, "run_callbacks", interrupt), self.assertRaises(InterruptedError):
+            train_one(folder, task, config, data)
+        train_one(folder, task, config, data)
+        self.assertTrue(json.loads((folder / "training.json").read_text())["resumed"])
+        self.assertTrue((folder / "weights/best_mask.pt").is_file())
+        self.assertEqual(len((folder / "results.csv").read_text().splitlines()), 3)
 
     def test_legacy_official_upsample_metadata(self):
         """Accept the 8.2.100 Upsample size spelling but still reject changes to its scale factor."""

@@ -1,5 +1,5 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""Single-device, resumable YOLO11/FCE segmentation queue. See README.md for server setup."""
+"""Single-device, resumable YOLO11/FCE and YOLO26 segmentation queue. See README.md for server setup."""
 
 from __future__ import annotations
 
@@ -29,11 +29,10 @@ def build_plan(suite: str) -> dict:
     """Expand the fixed experiment matrix in deterministic order without duplicating seed 42."""
     spec = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
     tasks = {}
-    for index, seed in enumerate(spec["seeds"]):
+    subset = {"smoke": {"E06"}, "core": {"E01", "E02", "E03", "E04", "E05", "E06"}}.get(suite)
+    for seed in spec["seeds"] if suite == "full" else spec["seeds"][:1]:
         for code, (model, stage) in spec["experiments"].items():
-            if (suite == "smoke" and code != "E06") or (suite == "core" and code in {"E07", "E08"}):
-                continue
-            if index and (suite != "full" or code not in spec["repeat"]):
+            if subset is not None and code not in subset:
                 continue
             name = f"{code}_{model.replace('-', '_')}_{stage}_seed{seed}"
             tasks[name] = {
@@ -144,7 +143,11 @@ def _prepare(run: Path, config: dict, state: dict, resume: bool):
     env_dir.mkdir(exist_ok=True)
     _environment(env_dir, config["train"]["device"])
     files = [*HERE.glob("*.py"), SPEC, *ROOT.glob("ultralytics/**/*.py"), run / "config.json"]
-    files.extend(ROOT.glob("ultralytics/cfg/models/11/yolo11*seg.yaml"))
+    configs = [
+        *ROOT.glob("ultralytics/cfg/models/11/yolo11*seg.yaml"),
+        ROOT / "ultralytics/cfg/models/26/yolo26-seg.yaml",
+    ]
+    files.extend(configs)
     files.append(ROOT / "ultralytics/cfg/default.yaml")
     code = {p.relative_to(ROOT).as_posix() if p.is_relative_to(ROOT) else p.name: _hash(p) for p in files}
     plan = build_plan(config["suite"])
@@ -165,7 +168,7 @@ def _prepare(run: Path, config: dict, state: dict, resume: bool):
     shutil.copyfile(SPEC, meta / SPEC.name)
     models = meta / "model_configs"
     models.mkdir(exist_ok=True)
-    for path in ROOT.glob("ultralytics/cfg/models/11/yolo11*seg.yaml"):
+    for path in configs:
         shutil.copyfile(path, models / path.name)
     prepare(Path(config["data_root"]), run / "_work", meta)
     if not resume:
@@ -217,17 +220,21 @@ def _launch(run: Path, name: str, phase: str, *, lock_fds: tuple[int, ...]):
 
 def _queue(run: Path, config: dict, state: dict, lock_fds: tuple[int, ...] = ()):
     tasks = state["tasks"]
-    # Smoke uses the same largest model, batch and input size, but never touches the held-out test set.
+    # Exercise both large model families at the requested resolution before starting the long queue.
     if config["suite"] != "smoke" and not state.get("smoke_passed"):
         smoke = run / "_work/smoke"
         smoke.mkdir(exist_ok=True)
-        _save(smoke / "status.json", {"tasks": build_plan("smoke")})
+        probes = {
+            name: task for name, task in tasks.items() if task["experiment"] in {"E06", "E10"} and task["seed"] == 42
+        }
+        _save(smoke / "status.json", {"tasks": probes})
         quick = dict(config, suite="smoke", train=dict(config["train"], epochs=1, close_mosaic=0, save_period=-1))
         _save(smoke / "config.json", quick)
         (smoke / "_work").mkdir(exist_ok=True)
         shutil.copyfile(run / "_work/data.yaml", smoke / "_work/data.yaml")
         _log(run, f"Preflight training: {smoke}")
-        _launch(smoke, next(iter(build_plan("smoke"))), "train", lock_fds=lock_fds)
+        for name in probes:
+            _launch(smoke, name, "train", lock_fds=lock_fds)
         state["smoke_passed"] = True
         _save(run / "status.json", state)
     phases = [("train", "TRAINED"), ("val", "EVALUATED")]
