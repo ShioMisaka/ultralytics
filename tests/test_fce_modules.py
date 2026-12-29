@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
@@ -18,11 +17,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from ultralytics.cfg import get_cfg  # noqa: E402
-from ultralytics.nn.modules import BiCoordCrossAtt, BiFPN_Concat, CoordAtt, CoordCrossAtt  # noqa: E402
-from ultralytics.nn.tasks import DetectionModel  # noqa: E402
-from ultralytics.utils.loss import BboxLoss, v8DetectionLoss  # noqa: E402
-from ultralytics.utils.metrics import bbox_wiou  # noqa: E402
+from ultralytics.cfg import get_cfg
+from ultralytics.nn.modules import BiCoordCrossAtt, BiFPN_Concat, CoordAtt, CoordCrossAtt
+from ultralytics.nn.tasks import DetectionModel
+from ultralytics.utils.loss import BboxLoss, v8DetectionLoss
+from ultralytics.utils.metrics import bbox_wiou
 
 
 def test_fce_modules_forward_backward():
@@ -56,10 +55,10 @@ def test_fce_modules_forward_backward():
         x_in = torch.randn(2, 64, 16, 24, requires_grad=True)
         y = bicca(x_in)
         assert y.shape == (2, 64, 16, 24)
-        assert bicca._last_attn_h.shape == (2, 4, 16, 24)
-        assert bicca._last_attn_w.shape == (2, 4, 24, 16)
-        assert bicca._last_gate_map.shape == (16, 24)
-        assert bicca._last_output.shape == (2, 64, 16, 24)
+        assert bicca._last_attn_h is not None and bicca._last_attn_h.shape == (2, 4, 16, 24)
+        assert bicca._last_attn_w is not None and bicca._last_attn_w.shape == (2, 4, 24, 16)
+        assert bicca._last_gate_map is not None and bicca._last_gate_map.shape == (16, 24)
+        assert bicca._last_output is not None and bicca._last_output.shape == (2, 64, 16, 24)
         y.sum().backward()
         assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
 
@@ -127,6 +126,55 @@ def test_wiouv3_focusing_monotonicity():
     assert r[-1].item() > 0.2
 
 
+def test_wiouv3_invalid_batch_and_recovery():
+    """Do not let an invalid foreground batch initialize or overwrite WIoU's moving mean."""
+    criterion = BboxLoss(iou_type="WIoU")
+    good = torch.tensor([0.5, 0.75])
+    for invalid in (float("nan"), float("inf"), -float("inf")):
+        criterion._wiouv3_focusing(torch.tensor([0.25, invalid]))
+        assert not hasattr(criterion, "_wiou_loss_mean")
+    expected = criterion._wiouv3_focusing(good)
+    assert criterion._wiou_loss_mean == 0.375
+    for invalid in (float("nan"), float("inf"), -float("inf")):
+        criterion._wiouv3_focusing(torch.tensor([0.25, invalid]))
+        assert criterion._wiou_loss_mean == 0.375
+        torch.testing.assert_close(criterion._wiouv3_focusing(good), expected)
+        criterion._wiou_loss_mean = invalid  # e.g. restoring a poisoned state from an older run
+        torch.testing.assert_close(criterion._wiouv3_focusing(good), expected)
+        assert criterion._wiou_loss_mean == 0.375
+    criterion._wiouv3_focusing(torch.tensor([0.5]))
+    assert abs(criterion._wiou_loss_mean - (0.1 * 0.375 + 0.9 * 0.5)) < 1e-7
+
+
+def test_wiouv3_validation_recovers_after_bad_boxes():
+    """An invalid validation loss must stay visible, but the next valid batch must recover."""
+    criterion = BboxLoss(iou_type="WIoU")
+    anchor = torch.tensor([[8.0, 8.0]])
+    target = torch.tensor([[[4.0, 4.0, 12.0, 12.0]]])
+    scores = torch.ones(1, 1, 1)
+
+    def evaluate(boxes):
+        return criterion(
+            torch.zeros(1, 1, 64),
+            boxes,
+            anchor,
+            target,
+            scores,
+            scores.sum(),
+            scores[..., 0].bool(),
+            torch.tensor([128.0, 128.0]),
+            torch.tensor([[8.0]]),
+        )[0]
+
+    with torch.inference_mode():
+        before = evaluate(target + 1)
+        assert torch.isfinite(before) and before > 0
+        assert not torch.isfinite(evaluate(torch.full_like(target, float("nan"))))
+        torch.testing.assert_close(evaluate(target + 1), before)
+        criterion._wiou_loss_mean = 1e-7
+        assert torch.isfinite(criterion._wiouv3_focusing(torch.tensor([0.0], dtype=torch.float16))).all()
+
+
 def test_bbox_loss_dfl_and_l1_branches():
     """Verify BboxLoss forward/backward across all iou_types for both YOLO11 (reg_max=16) and YOLO26 (reg_max=1)."""
     batch, n_anchors, nc = 2, 16, 4
@@ -168,7 +216,7 @@ def test_cfg_and_v8_detection_loss_wiou():
     assert cfg.iou_type == "WIoU"
 
     model = DetectionModel(cfg="yolo11n-fce.yaml", ch=3, nc=4, verbose=False)
-    model.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5, iou_type="WIoU")
+    model.__dict__["args"] = cfg
     criterion = v8DetectionLoss(model)
     assert criterion.bbox_loss.iou_type == "WIoU"
 
@@ -192,7 +240,7 @@ def test_yolo26_e2e_loss_wiou():
     from ultralytics.utils.loss import E2ELoss
 
     model = DetectionModel(cfg="yolo26n.yaml", ch=3, nc=4, verbose=False)
-    model.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5, iou_type="WIoU")
+    model.__dict__["args"] = get_cfg(overrides={"iou_type": "WIoU"})
     criterion = E2ELoss(model)
     assert criterion.one2many.bbox_loss.iou_type == "WIoU"
     assert criterion.one2one.bbox_loss.iou_type == "WIoU"
@@ -218,6 +266,8 @@ if __name__ == "__main__":
         test_bbox_wiou_properties,
         test_wiouv3_focusing_curve_shape,
         test_wiouv3_focusing_monotonicity,
+        test_wiouv3_invalid_batch_and_recovery,
+        test_wiouv3_validation_recovers_after_bad_boxes,
         test_bbox_loss_dfl_and_l1_branches,
         test_cfg_and_v8_detection_loss_wiou,
         test_yolo26_e2e_loss_wiou,

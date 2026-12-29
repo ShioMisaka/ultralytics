@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +25,27 @@ from ultralytics.utils.torch_utils import autocast, interpolate_bilinear
 
 from .metrics import bbox_iou, bbox_wiou, probiou
 from .tal import bbox2dist, rbox2dist
+
+if TYPE_CHECKING:
+    from ultralytics.nn.modules.block import RealNVP
+    from ultralytics.nn.modules.head import Detect, Pose, Pose26, SemanticSegment
+
+
+class _LossHyperparameters(Protocol):
+    """Loss-specific fields of the model's configuration namespace."""
+
+    box: float
+    cls: float
+    dfl: float
+    overlap_mask: bool
+    pose: float
+    kobj: float
+    rle: float
+    angle: float
+    dlog: float
+    dgrad: float
+    dlam: float
+    epochs: int
 
 
 class VarifocalLoss(nn.Module):
@@ -152,26 +173,31 @@ class BboxLoss(nn.Module):
             loss_iou = 1.0 - w_iou.detach()  # L_{WIoUv1} per sample
             if loss_iou.numel() == 0:
                 return torch.ones_like(loss_iou)
-            loss_iou = loss_iou.clamp(0, 4)  # guard against numerical anomalies
-
-            # Initialize running mean on first call
-            if not hasattr(self, "_wiou_loss_mean"):
-                self._wiou_loss_mean = loss_iou.mean().clamp(min=eps).item()
+            if loss_iou.dtype in (torch.float16, torch.bfloat16):
+                loss_iou = loss_iou.float()  # beta can exceed the FP16 range for a small running mean
+            # Preserve non-finite values through clamping so even an Inf invalidates the update.
+            loss_iou = torch.where(torch.isfinite(loss_iou), loss_iou.clamp(0, 4), loss_iou)
+            batch_mean = loss_iou.mean().item()
+            if not math.isfinite(batch_mean):
+                # Leave the actual invalid loss visible to the caller, but never poison subsequent batches.
+                return torch.ones_like(loss_iou)
+            batch_mean = max(batch_mean, eps)
+            running_mean = getattr(self, "_wiou_loss_mean", batch_mean)
+            if not math.isfinite(running_mean) or running_mean <= 0:
+                running_mean = batch_mean  # recover stale checkpoint state on the next valid batch
 
             # Outlier degree: β = L_i / mean(L) (linear, aligned with Wise-IoU official implementation)
             delta = 3.0
             alpha = 1.9
-            beta = loss_iou / (self._wiou_loss_mean + eps)
+            beta = loss_iou / (running_mean + eps)
 
-            # Dynamic non-monotonic focusing coefficient: r = β / (δ * α^(β - δ))
+            # Dynamic non-monotonic focusing coefficient.
             r = beta / (delta * torch.pow(alpha, beta - delta))
             r = r.clamp(0.0, 4.0)  # prevent extreme values
 
             # Update running mean with exponential moving average
             momentum = 0.9
-            self._wiou_loss_mean = (
-                (1 - momentum) * self._wiou_loss_mean + momentum * loss_iou.mean().clamp(min=eps).item()
-            )
+            self._wiou_loss_mean = (1 - momentum) * running_mean + momentum * batch_mean
 
         return r
 
@@ -188,10 +214,10 @@ class BboxLoss(nn.Module):
         stride: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute IoU and DFL (or L1 when reg_max <= 1) losses for bounding boxes."""
-        fg_mask = fg_mask.nonzero(as_tuple=True)  # index once; long-index gathers and their backward do not sync
-        weight = target_scores[fg_mask].sum(-1, keepdim=True)
-        pred_fg = pred_bboxes[fg_mask]
-        target_fg = target_bboxes[fg_mask]
+        fg_indices = fg_mask.nonzero(as_tuple=True)  # index once; long-index gathers and their backward do not sync
+        weight = target_scores[fg_indices].sum(-1, keepdim=True)
+        pred_fg = pred_bboxes[fg_indices]
+        target_fg = target_bboxes[fg_indices]
 
         if self.iou_type == "WIoU":
             # WIoU v3: base metric + dynamic non-monotonic focusing mechanism
@@ -211,7 +237,9 @@ class BboxLoss(nn.Module):
         # DFL loss
         if self.dfl_loss:
             target_ltrb = bbox2dist(anchor_points, target_bboxes, self.dfl_loss.reg_max - 1)
-            loss_dfl = self.dfl_loss(pred_dist[fg_mask].view(-1, self.dfl_loss.reg_max), target_ltrb[fg_mask]) * weight
+            loss_dfl = (
+                self.dfl_loss(pred_dist[fg_indices].view(-1, self.dfl_loss.reg_max), target_ltrb[fg_indices]) * weight
+            )
             loss_dfl = loss_dfl.sum() / target_scores_sum
         else:
             target_ltrb = bbox2dist(anchor_points, target_bboxes)
@@ -223,7 +251,8 @@ class BboxLoss(nn.Module):
             pred_dist[..., 0::2].div_(imgsz[1])
             pred_dist[..., 1::2].div_(imgsz[0])
             loss_dfl = (
-                F.l1_loss(pred_dist[fg_mask], target_ltrb[fg_mask], reduction="none").mean(-1, keepdim=True) * weight
+                F.l1_loss(pred_dist[fg_indices], target_ltrb[fg_indices], reduction="none").mean(-1, keepdim=True)
+                * weight
             )
             loss_dfl = loss_dfl.sum() / target_scores_sum
 
@@ -426,9 +455,9 @@ class v8DetectionLoss:
     ):  # model must be de-paralleled
         """Initialize v8DetectionLoss with model parameters and task-aligned assignment settings."""
         device = next(model.parameters()).device  # get model device
-        h = model.args  # hyperparameters
+        h = cast(_LossHyperparameters, model.args)
 
-        m = model.model[-1]  # Detect() module
+        m = cast("Detect", cast(nn.Sequential, model.model)[-1])
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         self.hyp = h
         self.stride = m.stride  # model strides
@@ -475,7 +504,7 @@ class v8DetectionLoss:
             offsets = offsets.cumsum(0)
             within_idx = torch.arange(nl, device=self.device) - offsets[batch_idx]
             out[batch_idx, within_idx] = targets[:, 1:]
-            out[..., 1:5] = xywh2xyxy(out[..., 1:5].mul_(scale_tensor))
+            out[..., 1:5] = cast(torch.Tensor, xywh2xyxy(out[..., 1:5].mul_(scale_tensor)))
         return out
 
     def bbox_decode(self, anchor_points: torch.Tensor, pred_dist: torch.Tensor) -> torch.Tensor:
@@ -488,7 +517,7 @@ class v8DetectionLoss:
         return dist2bbox(pred_dist, anchor_points, xywh=False)
 
     def get_assigned_targets_and_loss(
-        self, preds: dict[str, torch.Tensor], batch: dict[str, Any], **assign_kwargs
+        self, preds: dict[str, torch.Tensor], batch: dict[str, Any], **assign_kwargs: torch.Tensor
     ) -> tuple:
         """Calculate the box, cls, and dfl losses and return them with the assigned targets.
 
@@ -501,11 +530,12 @@ class v8DetectionLoss:
             preds["boxes"].permute(0, 2, 1).contiguous(),
             preds["scores"].permute(0, 2, 1).contiguous(),
         )
-        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+        feats = cast("list[torch.Tensor]", preds["feats"])
+        anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
 
         dtype = pred_scores.dtype
         batch_size = pred_scores.shape[0]
-        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
 
         # Targets
         targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
@@ -588,7 +618,7 @@ class v8SegmentationLoss(v8DetectionLoss):
         """Initialize the v8SegmentationLoss class with model parameters and mask overlap setting."""
         super().__init__(model, tal_topk, tal_topk2)
         self.loss_names = ("box_loss", "seg_loss", *self.loss_names[1:], "sem_loss")
-        self.overlap = model.args.overlap_mask
+        self.overlap = cast(_LossHyperparameters, model.args).overlap_mask
         self.bcedice_loss = BCEDiceLoss(weight_bce=0.5, weight_dice=0.5)
 
     def loss(
@@ -613,9 +643,8 @@ class v8SegmentationLoss(v8DetectionLoss):
                 # masks = F.interpolate(masks[None], (mask_h, mask_w), mode="nearest")[0]
                 proto = interpolate_bilinear(proto, masks.shape[-2:])
 
-            imgsz = (
-                torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=pred_masks.dtype) * self.stride[0]
-            )
+            feats = cast("list[torch.Tensor]", preds["feats"])
+            imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=pred_masks.dtype) * self.stride[0]
             loss[1] = self.calculate_segmentation_loss(
                 fg_mask,
                 masks,
@@ -698,8 +727,9 @@ class v8SegmentationLoss(v8DetectionLoss):
         # Normalize to mask size
         mxyxy = target_bboxes_normalized * torch.tensor([mask_w, mask_h, mask_w, mask_h], device=proto.device)
 
+        overlap_masks, ids = (), ()
         if self.overlap:  # (bs, h, w) index masks, compared per image
-            masks, ids = masks.unbind(), (mask_idx + 1).view(-1, 1, 1).split(counts)
+            overlap_masks, ids = masks.unbind(), (mask_idx + 1).view(-1, 1, 1).split(counts)
         else:  # row of each anchor's object in the flat (n_objects, h, w) masks
             n_obj = torch.bincount(batch_idx.view(-1).long().to(b.device), minlength=len(counts))
             mask_idx = mask_idx + (n_obj.cumsum(0) - n_obj)[b]
@@ -716,7 +746,7 @@ class v8SegmentationLoss(v8DetectionLoss):
                 pred_mask = [torch.bmm(c[None], p[None]) for c, p in zip(coefs[i:j], protos[i:j])]
                 pred_mask = (torch.cat(pred_mask, 1) if j - i > 1 else pred_mask[0]).view(n, mask_h, mask_w)
                 if self.overlap:
-                    gt_mask = [m == g for m, g in zip(masks[i:j], ids[i:j])]
+                    gt_mask = [m == g for m, g in zip(overlap_masks[i:j], ids[i:j])]
                     gt_mask = (torch.cat(gt_mask) if j - i > 1 else gt_mask[0]).float()
                 else:
                     gt_mask = masks[mask_idx[s : s + n]]
@@ -736,8 +766,13 @@ class SegmentLoss26(v8SegmentationLoss):
         args = {k: getattr(self.assigner, k) for k in ("topk", "topk2", "num_classes", "alpha", "beta", "stride")}
         self.assigner = SegTaskAlignedAssigner(**args)
 
-    def get_assigned_targets_and_loss(self, preds: dict[str, torch.Tensor], batch: dict[str, Any]) -> tuple:
+    def get_assigned_targets_and_loss(
+        self, preds: dict[str, torch.Tensor], batch: dict[str, Any], **assign_kwargs: torch.Tensor
+    ) -> tuple:
         """Assign with mask coefficients, prototype-pixel scales, prototypes and per-object ground-truth masks."""
+        if assign_kwargs:  # These inputs are generated here, not supplied by the caller.
+            key = next(iter(assign_kwargs))
+            raise TypeError(f"SegmentLoss26.get_assigned_targets_and_loss() got an unexpected keyword argument {key!r}")
         batch_idx = batch["batch_idx"].view(-1).long().to(self.device)
         proto = (preds["proto"][0] if isinstance(preds["proto"], tuple) else preds["proto"]).detach()
         bs, _, mh, mw = proto.shape
@@ -751,7 +786,8 @@ class SegmentLoss26(v8SegmentationLoss):
             gt_masks = masks.new_zeros(bs, int(n.max()), *masks.shape[1:])
             gt_masks[batch_idx, torch.arange(len(batch_idx), device=self.device) - (n.cumsum(0) - n)[batch_idx]] = masks
             gt_masks = gt_masks > 0.5
-        mask_scale = (mh / (preds["feats"][0].shape[2] * self.stride[0])).expand(bs, 1)
+        feats = cast("list[torch.Tensor]", preds["feats"])
+        mask_scale = (mh / (feats[0].shape[2] * self.stride[0])).expand(bs, 1)
         pd_coef = preds["mask_coefficient"].detach().permute(0, 2, 1)
         return super().get_assigned_targets_and_loss(
             preds, batch, pd_coef=pd_coef, mask_scale=mask_scale, proto=proto, gt_masks=gt_masks
@@ -767,7 +803,7 @@ class v8PoseLoss(v8DetectionLoss):
         """Initialize v8PoseLoss with model parameters and keypoint-specific loss functions."""
         super().__init__(model, tal_topk, tal_topk2)
         self.loss_names = ("box_loss", "pose_loss", "kobj_loss", *self.loss_names[1:])
-        self.kpt_shape = model.model[-1].kpt_shape
+        self.kpt_shape = cast("Pose", cast(nn.Sequential, model.model)[-1]).kpt_shape
         self.bce_pose = nn.BCEWithLogitsLoss()
         is_pose = self.kpt_shape == [17, 3]
         nkpt = self.kpt_shape[0]  # number of keypoints
@@ -797,7 +833,8 @@ class v8PoseLoss(v8DetectionLoss):
         loss[0], loss[3], loss[4] = det_loss[0], det_loss[1], det_loss[2]
 
         batch_size = pred_kpts.shape[0]
-        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=pred_kpts.dtype) * self.stride[0]
+        feats = cast("list[torch.Tensor]", preds["feats"])
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=pred_kpts.dtype) * self.stride[0]
 
         # Pboxes
         pred_kpts = self.kpts_decode(anchor_points, pred_kpts.view(batch_size, -1, *self.kpt_shape))  # (b, h*w, 17, 3)
@@ -852,7 +889,7 @@ class v8PoseLoss(v8DetectionLoss):
         stride_tensor: torch.Tensor,
         target_bboxes: torch.Tensor,
         pred_kpts: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | int, ...]:
         """Calculate the keypoints loss for the model.
 
         This function calculates the keypoints loss and keypoints object loss for a given batch. The keypoints loss is
@@ -879,7 +916,7 @@ class v8PoseLoss(v8DetectionLoss):
             target_bboxes /= stride_tensor
             gt_kpt = keypoints[masks.nonzero(as_tuple=True)[0], target_gt_idx[masks]]
             gt_kpt[..., :2].div_(stride_tensor.view(1, -1).expand(masks.shape[0], -1)[masks][:, None, None])
-            area = xyxy2xywh(target_bboxes[masks])[:, 2:].prod(1, keepdim=True)
+            area = cast(torch.Tensor, xyxy2xywh(target_bboxes[masks]))[:, 2:].prod(dim=1, keepdim=True)
             pred_kpt = pred_kpts[masks]
             kpt_mask = gt_kpt[..., 2] != 0
             kpts_loss = self.keypoint_loss(pred_kpt, gt_kpt, kpt_mask, area)  # pose loss
@@ -900,8 +937,9 @@ class PoseLoss26(v8PoseLoss):
         super().__init__(model, tal_topk, tal_topk2)
         is_pose = self.kpt_shape == [17, 3]
         nkpt = self.kpt_shape[0]  # number of keypoints
-        self.rle_loss = None
-        self.flow_model = model.model[-1].flow_model if hasattr(model.model[-1], "flow_model") else None
+        self.rle_loss: RLELoss | None = None
+        head = cast("Pose26", cast(nn.Sequential, model.model)[-1])
+        self.flow_model = head.flow_model if hasattr(head, "flow_model") else None
         if self.flow_model is not None:
             self.rle_loss = RLELoss(use_target_weight=True).to(self.device)
             self.loss_names += ("rle_loss",)
@@ -919,9 +957,10 @@ class PoseLoss26(v8PoseLoss):
         loss = torch.zeros(
             6 if self.rle_loss else 5, device=self.device
         )  # box, kpt_location, kpt_visibility, cls, dfl[, rle]
-        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+        feats = cast("list[torch.Tensor]", preds["feats"])
+        anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
         batch_size = pred_kpts.shape[0]
-        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=pred_kpts.dtype) * self.stride[0]
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=pred_kpts.dtype) * self.stride[0]
 
         pred_kpts = pred_kpts.view(batch_size, -1, *self.kpt_shape)  # (b, h*w, 17, 3)
 
@@ -974,7 +1013,9 @@ class PoseLoss26(v8PoseLoss):
 
     def _rle_zero(self, pred_kpt: torch.Tensor) -> torch.Tensor:
         """Return a zero RLE loss keeping `pred_kpt` and the flow model in the graph, for Multi-GPU DDP."""
-        return pred_kpt[..., :0].sum() + sum(p[..., :0].sum() for p in self.flow_model.parameters())
+        # RLE loss is enabled only when the head supplies a flow model.
+        flow_model = cast("RealNVP", self.flow_model)
+        return pred_kpt[..., :0].sum() + sum(p[..., :0].sum() for p in flow_model.parameters())
 
     def calculate_rle_loss(self, pred_kpt: torch.Tensor, gt_kpt: torch.Tensor, kpt_mask: torch.Tensor) -> torch.Tensor:
         """Calculate the RLE (Residual Log-likelihood Estimation) loss for keypoints.
@@ -1014,9 +1055,10 @@ class PoseLoss26(v8PoseLoss):
         pred_sigma = pred_sigma[valid_mask]
         target_weights = target_weights[valid_mask]
 
-        log_phi = self.flow_model.log_prob(error)
+        flow_model = cast("RealNVP", self.flow_model)
+        log_phi = flow_model.log_prob(error)
 
-        return self.rle_loss(pred_sigma, log_phi, error, target_weights)
+        return cast(RLELoss, self.rle_loss)(pred_sigma, log_phi, error, target_weights)
 
     def calculate_keypoints_loss(
         self,
@@ -1026,7 +1068,7 @@ class PoseLoss26(v8PoseLoss):
         stride_tensor: torch.Tensor,
         target_bboxes: torch.Tensor,
         pred_kpts: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | int, torch.Tensor | int, torch.Tensor | int]:
         """Calculate the keypoints loss for the model.
 
         This function calculates the keypoints loss and keypoints object loss for a given batch. The keypoints loss is
@@ -1055,7 +1097,7 @@ class PoseLoss26(v8PoseLoss):
             target_bboxes /= stride_tensor
             gt_kpt = keypoints[masks.nonzero(as_tuple=True)[0], target_gt_idx[masks]]
             gt_kpt[..., :2].div_(stride_tensor.view(1, -1).expand(masks.shape[0], -1)[masks][:, None, None])
-            area = xyxy2xywh(target_bboxes[masks])[:, 2:].prod(1, keepdim=True)
+            area = cast(torch.Tensor, xyxy2xywh(target_bboxes[masks]))[:, 2:].prod(dim=1, keepdim=True)
             pred_kpt = pred_kpts[masks]
             kpt_mask = gt_kpt[..., 2] != 0
             kpts_loss = self.keypoint_loss(pred_kpt, gt_kpt, kpt_mask, area)  # pose loss
@@ -1075,7 +1117,8 @@ class v8ClassificationLoss:
     def __init__(self, model: torch.nn.Module | None = None):
         """Initialize the loss with the model's cls_pw class weights, if set."""
         w = getattr(model, "class_weights", None)
-        self.class_weights = None if w is None else w.to(next(model.parameters()))  # match model device and dtype
+        # A class weight can only come from a supplied model; match its device and dtype.
+        self.class_weights = None if w is None else w.to(next(cast(nn.Module, model).parameters()))
 
     def __call__(self, preds: Any, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the classification loss between predictions and true labels."""
@@ -1132,11 +1175,12 @@ class v8OBBLoss(v8DetectionLoss):
             preds["scores"].permute(0, 2, 1).contiguous(),
             preds["angle"].permute(0, 2, 1).contiguous(),
         )
-        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+        feats = cast("list[torch.Tensor]", preds["feats"])
+        anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
         batch_size = pred_angle.shape[0]  # batch size
 
         dtype = pred_scores.dtype
-        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
 
         # targets
         try:
@@ -1209,7 +1253,7 @@ class v8OBBLoss(v8DetectionLoss):
         return loss * batch_size, dict(zip(self.loss_names, loss.detach()))  # loss(box, cls, dfl, angle)
 
     def bbox_decode(
-        self, anchor_points: torch.Tensor, pred_dist: torch.Tensor, pred_angle: torch.Tensor
+        self, anchor_points: torch.Tensor, pred_dist: torch.Tensor, pred_angle: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Decode predicted object bounding box coordinates from anchor points and distribution.
 
@@ -1221,6 +1265,8 @@ class v8OBBLoss(v8DetectionLoss):
         Returns:
             (torch.Tensor): Predicted rotated bounding boxes with angles, (bs, h*w, 5).
         """
+        if pred_angle is None:
+            raise TypeError("v8OBBLoss.bbox_decode() missing 1 required positional argument: 'pred_angle'")
         if self.use_dfl:
             b, a, c = pred_dist.shape  # batch, anchors, channels
             pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.type(pred_dist.dtype))
@@ -1269,7 +1315,7 @@ class DepthLoss26:
         """Initialize DepthLoss26."""
         device = next(model.parameters()).device
         self.device = device
-        h = model.args  # hyperparameters
+        h = cast(_LossHyperparameters, model.args)
         self.silog_weight = h.dlog
         self.grad_weight = h.dgrad
         self.silog_lambda = h.dlam  # 1.0 = scale-invariant, 0.0 = log-RMSE
@@ -1465,7 +1511,7 @@ class SemanticSegmentationLoss(nn.Module):
             model (torch.nn.Module): Model containing the SemanticSegment head.
         """
         super().__init__()
-        m = model.model[-1]
+        m = cast("SemanticSegment", cast(nn.Sequential, model.model)[-1])
         self.nc = m.nc
         self.device = next(model.parameters()).device
         self.dtype = next(model.parameters()).dtype
