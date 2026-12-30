@@ -23,39 +23,39 @@ SPLITS = ("val", "test")
 DIMENSIONS = ("experiment", "model", "fce_augment", "scale", "seed")
 META = ("task", "split", *DIMENSIONS, "status", "seconds")
 WEIGHTS = {"best.pt", "best_mask.pt", "last.pt"}
-RESULT_SUFFIXES = {
-    ".csv",
-    ".tsv",
-    ".json",
-    ".jsonl",
-    ".xlsx",
-    ".yaml",
-    ".yml",
-    ".log",
-    ".txt",
-    ".md",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".svg",
-    ".pdf",
-    ".html",
-}
-RESULT_DIRS = {"experiments", "reproducibility", "reports", "figures", "plots", "logs"}
-EXCLUDED = {
-    "_work",
-    "cache",
-    "caches",
-    "tmp",
-    "temp",
-    "data",
-    "dataset",
-    "datasets",
-    "images",
-    "labels",
-    "annotations",
-    "checkpoints",
-}
+TIERS = ("analysis", "visuals", "weights")
+PACK_MODES = (*TIERS, "split", "results", "all")
+SUMMARY_FILES = (
+    "RUN_SUMMARY.txt",
+    "summary.csv",
+    "summary.json",
+    "summary.xlsx",
+    "comparison.csv",
+    "robustness.csv",
+    "augmentation_ablation.csv",
+    "model_comparison.csv",
+    "scale_comparison.csv",
+)
+REPORTS = (*SUMMARY_FILES, "config.json", "status.json", "pipeline.log")
+ENVIRONMENT = ("environment.txt", "git_info.json", "gpu_info.txt", "pip_freeze.txt")
+REPRODUCIBILITY = (
+    *ENVIRONMENT,
+    "closest_pairs.csv",
+    "code_hashes.json",
+    "dataset_statistics.json",
+    "experiments.yaml",
+    "plan.json",
+    "pretrained_hashes.json",
+    "resolved_config.yaml",
+    "split_manifest.csv",
+)
+TASK_REPORTS = ("args.yaml", "best_mask.json", "results.csv", "train.log", "training.json", "weight_transfer.json")
+SPLIT_REPORTS = ("by_class_size.csv", "metrics.json", "per_class.csv", "per_image.csv", "robustness.csv", "speed.json")
+FINAL_PLOTS = (
+    "confusion_matrix.png",
+    "confusion_matrix_normalized.png",
+    *(f"{kind}{metric}_curve.png" for kind in ("Box", "Mask") for metric in ("P", "R", "PR", "F1")),
+)
 MAX_RESULT_BYTES = 32 * 1024**2  # Bound result artifacts; selected weights are exempt.
 MANIFEST = "MANIFEST.sha256"
 WEIGHT_INDEX = "weights_index.json"
@@ -327,40 +327,72 @@ def summarize(run: Path) -> None:
             path.replace(run / path.name)
 
 
-def _artifacts(run: Path, dest: Path, tasks: dict) -> tuple[list[Path], list[Path]]:
-    """Select result artifacts and approved checkpoint paths, in stable order."""
-    results, weights = [], []
-    for root, dirs, files in os.walk(run):
-        folder = Path(root)
-        parts = folder.relative_to(run).parts
-        allowed = RESULT_DIRS if not parts else tasks if parts == ("experiments",) else None
-        dirs[:] = sorted(
-            name for name in dirs if (allowed is None or name in allowed) and _result_directory(folder / name, dest)
-        )
-        for name in sorted(files):
-            if name in {MANIFEST, WEIGHT_INDEX} or name.endswith("_RUN_SUMMARY.txt") or _temporary(name):
-                continue
-            file = folder / name
-            info = _visible(file)
-            if not info or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                continue
-            if len(parts) == 3 and parts[0] == "experiments" and parts[2] == "weights" and name in WEIGHTS:
-                weights.append(file)
-            elif "weights" not in parts and file.suffix.lower() in RESULT_SUFFIXES and info.st_size <= MAX_RESULT_BYTES:
-                results.append(file)
-    return results, weights
+def summary_ready(run: Path) -> bool:
+    """Reuse existing completed reports only if the full set postdates the last task state change."""
+    updated = (run / "status.json").stat().st_mtime_ns
+    outputs = (*SUMMARY_FILES, *(f"comparison_{split}.svg" for split in SPLITS))
+    return all((path := _local_file(run, name)) is not None and path.stat().st_mtime_ns >= updated for name in outputs)
 
 
-def _result_directory(path: Path, dest: Path) -> bool:
-    """Decide whether to walk an artifact directory."""
-    return (
-        path != dest and path.name.lower() not in EXCLUDED and not _temporary(path.name) and _visible(path) is not None
-    )
+def _visual_paths(run: Path, base: tuple[str, ...]):
+    """Include only final evaluation plots and overlays referenced by the current per-image report."""
+    for name in FINAL_PLOTS:
+        yield (*base, "plots", name)
+    report = _local_file(run, *base, "per_image.csv")
+    if report is None:
+        return
+    with report.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            for key in ("prediction_path", "failure_path"):
+                name = row.get(key) or ""
+                if re.fullmatch(r"(?:predictions|failures/[\w-]+)/[\w-]+\.jpe?g", name):
+                    yield (*base, *name.split("/"))
 
 
-def _temporary(name: str) -> bool:
-    """Identify cache and temporary names, including double extensions."""
-    return bool(set(re.split(r"[._-]", name.lower())) & {"cache", "tmp", "temp", "part", "partial", "bak", "swp"})
+def _batch_paths(tier: str):
+    """Select batch-level reports and snapshots, never scratch or preflight directories."""
+    if tier == "analysis":
+        for name in REPORTS:
+            yield (name,)
+        for name in REPRODUCIBILITY:
+            yield ("reproducibility", name)
+        for name in ENVIRONMENT:
+            yield ("reproducibility", "resume", name)
+        for name in ("yolo11-seg.yaml", "yolo11-fce-seg.yaml", "yolo26-seg.yaml"):
+            yield ("reproducibility", "model_configs", name)
+    elif tier == "visuals":
+        for split in SPLITS:
+            yield (f"comparison_{split}.svg",)
+
+
+def _artifact_paths(run: Path, tasks: dict, tier: str):
+    """Enumerate only artifacts of tasks declared in the batch status."""
+    yield from _batch_paths(tier)
+    for task in sorted(tasks):
+        base = ("experiments", task)
+        if tier == "weights":
+            for name in sorted(WEIGHTS):
+                yield (*base, "weights", name)
+        elif tier == "analysis":
+            for name in TASK_REPORTS:
+                yield (*base, name)
+            for split in SPLITS:
+                for name in SPLIT_REPORTS:
+                    yield (*base, split, name)
+        else:
+            yield (*base, "results.png")
+            for split in SPLITS:
+                yield from _visual_paths(run, (*base, split))
+
+
+def _artifacts(run: Path, tasks: dict, tier: str) -> list[Path]:
+    """Resolve only the requested tier, rejecting links, duplicates and oversized report files."""
+    files = []
+    for parts in sorted(set(_artifact_paths(run, tasks, tier))):
+        file = _local_file(run, *parts)
+        if file is not None and (tier == "weights" or file.stat().st_size <= MAX_RESULT_BYTES):
+            files.append(file)
+    return files
 
 
 def _digest(stream) -> tuple[str, int]:
@@ -386,7 +418,7 @@ def _verify_tar(path: Path, expected: dict[str, tuple[str, int]]) -> None:
         raise ValueError(f"Archive member verification failed: {path}")
 
 
-def _make_tar(path: Path, run: Path, results: list[Path], weights: list[Path], tasks: dict, index: bool) -> None:
+def _make_tar(path: Path, run: Path, files: list[Path], tasks: dict, index: bool) -> None:
     """Build one gzip tarball with an internal manifest and optional weight index."""
     expected, checkpoints = {}, []
     with tarfile.open(path, "w:gz", compresslevel=3) as archive:
@@ -397,7 +429,7 @@ def _make_tar(path: Path, run: Path, results: list[Path], weights: list[Path], t
             archive.addfile(entry, BytesIO(payload))
             expected[name] = (hashlib.sha256(payload).hexdigest(), len(payload))
 
-        for file in [*results, *weights]:
+        for file in files:
             relative = file.relative_to(run)
             name = relative.as_posix()
             source = _local_file(run, *relative.parts)
@@ -454,38 +486,32 @@ def _output_names(dest: Path, batch: str, mode: str, kinds: tuple[str, ...]) -> 
     raise AssertionError("unreachable")
 
 
-def package(run: Path, dest: Path, mode: str) -> list[Path]:
+def package(run: Path, dest: Path, mode: str = "analysis") -> list[Path]:
     """Archive existing run artifacts; call summarize first to include its reports.
 
     Args:
         run (Path): Batch directory containing status.json and the experiments tree.
         dest (Path): Destination directory. Collisions create a new revision rather than overwrite files.
-        mode (str): ``split`` for two tarballs, ``results`` or ``weights`` for one, ``all`` for one combined archive.
+        mode (str): One tier, ``split`` for three archives, or legacy combined ``results``/``all``.
 
     Returns:
-        (list[Path]): Published archives in results-before-weights order. Sidecars are written but not returned.
+        (list[Path]): Published archives in tier order. Sidecars are written but not returned.
     """
-    if mode not in {"split", "results", "weights", "all"}:
+    if mode not in PACK_MODES:
         raise ValueError(f"Unknown package mode: {mode!r}")
     run, dest = Path(os.path.abspath(run)), dest.resolve()
     batch, tasks = _status(run)
     run = run.resolve()  # Normalize Windows short paths after checking the root is not a link.
-    results, weights = _artifacts(run, dest, tasks)
-    kinds = ("results", "weights") if mode == "split" else (mode,)
+    kinds = TIERS if mode == "split" else (mode,)
     dest.mkdir(parents=True, exist_ok=True)
     names, summary = _output_names(dest, batch, mode, kinds)
     with TemporaryDirectory(prefix=".fce-package-", dir=dest) as directory:
         stage = Path(directory)
         for kind, name in zip(kinds, names):
             path = stage / name
-            _make_tar(
-                path,
-                run,
-                results if kind != "weights" else [],
-                weights if kind != "results" else [],
-                tasks,
-                index=kind != "results",
-            )
+            tiers = {"results": TIERS[:2], "all": TIERS}.get(kind, (kind,))
+            files = [file for tier in tiers for file in _artifacts(run, tasks, tier)]
+            _make_tar(path, run, files, tasks, index="weights" in tiers)
             with path.open("rb") as stream:
                 digest, _ = _digest(stream)
             path.with_suffix(".gz.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")

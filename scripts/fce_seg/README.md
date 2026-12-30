@@ -24,11 +24,11 @@ W="$HOME/fce-workspace"
 python -u scripts/fce_seg/train.py --suite full \
   --data-root "$W/datasets/250126_dataset/origin" \
   --weights-dir "$W/weights" --output-root "$W/runs" \
-  --device 0 --imgsz 1280 --batch 8 --workers 8 --pack split
+  --device 0 --imgsz 1280 --batch 8 --workers 8
 ```
 
 - `Ctrl+B` 后按 `D` 离开，`tmux attach -t fce-seg` 重新连接。tmux 只防 SSH 断开，服务器重启后需手动恢复。
-- 首次在新机器上建议先将 `full` 改为 `smoke`，按正式分辨率和批量跑一轮 E06、干净验证和打包。显存不足先减 `--batch`；若仍不足再统一改分辨率。正式批次会先跑独立 E06 预检，含 YOLO26 的批次还会预检 E10，各一轮，不计入结果。两项通过后才进入长队列。自动降 batch 会被拒绝。
+- 首次在新机器上建议先将 `full` 改为 `smoke`，按正式分辨率和批量跑一轮 E06 和干净验证。独立 `smoke` 默认只汇总，不打包；要测试归档可显式加 `--pack analysis`。显存不足先减 `--batch`；若仍不足再统一改分辨率。正式批次会先跑独立 E06 预检，含 YOLO26 的批次还会预检 E10，各一轮，不计入结果。两项通过后才进入长队列。自动降 batch 会被拒绝。
 - 只想检查环境、数据和计划时，在正式命令末尾加 `--prepare-only`，核查后用 `--resume-run` 启动同一批次。`--val-only` 则冻结为不运行最终测试的开发批次。正式批次默认为 200 轮，可用 `--epochs` 指定大于 20 的预算。
 - 输出为 `runs/fce_seg_YYYYMMDD_HHMMSS/`。查看 `pipeline.log`、`status.json` 和 `experiments/<任务>/train.log`；预检日志在 `_work/smoke/experiments/`。磁盘估算不包括全部可视化、重试备份和其他用户的占用，需预留余量。
 
@@ -38,24 +38,35 @@ python -u scripts/fce_seg/train.py --suite full \
 RUN="$HOME/fce-workspace/runs/fce_seg_YYYYMMDD_HHMMSS"  # 改为实际目录
 # 中断、部分任务失败或仅完成准备后：
 python -u scripts/fce_seg/train.py --resume-run "$RUN"
-# 只重建报表和压缩包，不进入训练或评估：
-python -u scripts/fce_seg/train.py --pack-only "$RUN" --pack split
+# 只打分析包，不训练、不评估；旧批次即使配置为 split 也只打分析包：
+python -u scripts/fce_seg/train.py --pack-only "$RUN"
+# 按需单独打图或权重（任选其一）：
+python -u scripts/fce_seg/train.py --pack-only "$RUN" --pack visuals
+python -u scripts/fce_seg/train.py --pack-only "$RUN" --pack weights
 ```
 
 恢复须保留原路径、源数据、权重和同一版本代码，不能替换实验配置。已完成阶段跳过；训练中断时检查 `last.pt` 和阶段检查点、CSV 以及最佳权重是否一致。不具备续训条件时将原权重留在 `_work/`，仅从头重跑该任务。服务器 `weights/live*.pt` 保存与当前或阶段断点配套的 FP32 实时参数和 WIoU 运行均值，不进入回传包；恢复训练不能只复制一个 `last.pt`。正常收尾的 `last.pt` 已去除优化器。恢复不保证随机数流逐位一致。单任务失败不阻塞其他独立任务，批次会打包已有产物并以非零状态退出。预检失败、磁盘不足或外部中断时先排查，必要时单独执行 `--pack-only`。
 
-默认在 `--output-root` 的**同级** `packages/` 下生成 `<批次>_results.tar.gz`、`<批次>_weights.tar.gz`、各自的 `.sha256` 和批次摘要。重名自动加 `_r02` 等版本号。`--pack results`、`weights`、`all` 分别只打研究结果、只打权重或合并。每包有 `MANIFEST.sha256`；权重包另有 `weights_index.json`。先确认 `RUN_SUMMARY.txt` 中任务全部完成，再手动回收。图表、预测和失败图包含实验画面，结果包仅供内部使用。
+正式训练默认只生成分析包，写到 `--output-root` 的**同级** `packages/`。保留服务器运行目录，后续可按需补包。`--pack-only` 复用已有汇总；缺失或早于最新任务状态时重新汇总（单打权重除外）。
+
+| `--pack` | 文件后缀 | 内容 |
+|---|---|---|
+| `analysis`（默认） | `_analysis.tar.gz` | 汇总表、逐轮和逐图指标、日志、配置、划分与环境快照，不含图片和权重 |
+| `visuals` | `_visuals.tar.gz` | 对比图、训练曲线、最终评估曲线与混淆矩阵、逐图表引用的预测和失败图，仅供内部使用 |
+| `weights` | `_weights.tar.gz` | 每个任务已有的 `best_mask.pt`、`best.pt`、`last.pt` 和 `weights_index.json` |
+
+`split` 一次生成三包；兼容 `results`（分析和图合包）和 `all`（三类合包）。不收录预检目录、训练和验证批次拼图、缓存、阶段和实时检查点。每包有 `MANIFEST.sha256` 和外部 `.sha256`，另有批次摘要。重名自动加 `_r02` 等版本号，按实际输出替换下方批次前缀。
 
 ```bash
 # Linux 服务器，按实际批次替换通配前缀
 cd "$HOME/fce-workspace/packages"
-sha256sum -c fce_seg_YYYYMMDD_HHMMSS_*.tar.gz.sha256
+sha256sum -c fce_seg_YYYYMMDD_HHMMSS_analysis.tar.gz.sha256
 ```
 
 ```powershell
 # Windows 本机，在仓库外的结果目录执行，替换账号、路径与批次号
-scp 'user@server:/home/user/fce-workspace/packages/fce_seg_YYYYMMDD_HHMMSS_*' .
-Get-ChildItem *.tar.gz.sha256 | ForEach-Object {
+scp 'user@server:/home/user/fce-workspace/packages/fce_seg_YYYYMMDD_HHMMSS_analysis*' .
+Get-ChildItem fce_seg_YYYYMMDD_HHMMSS_analysis.tar.gz.sha256 | ForEach-Object {
     $expected, $name = (Get-Content $_.FullName -Raw).Trim() -split '  ', 2
     if ((Get-FileHash -Algorithm SHA256 $name).Hash -ne $expected) { throw "校验失败：$name" }
 }

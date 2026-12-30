@@ -24,7 +24,7 @@ class PackageTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.batch_dir = self.root / "run"
+        self.batch_dir = self.root / "runs/run"
         self.first = "experiments/E01_y11m_seg_base_seed42/"
         self.failed = "experiments/E02_y11s_seg_fce_seed42/"
         tasks = {}
@@ -50,10 +50,31 @@ class PackageTests(unittest.TestCase):
             self.put(self.first + f"weights/{weight}", weight)
         self.put(self.failed + "train.log", "partial log")
         self.put(self.failed + "weights/last.pt", "partial weight")
-        self.put(self.first + "train/results.png", "plot bytes")
+        self.put(self.first + "results.png", "plot bytes")
+        self.put(self.first + "results.csv", "epoch,val/box_loss\n1,0.33\n")
+        self.put(self.first + "val/plots/MaskPR_curve.png", "final metric curve")
+        self.put(self.first + "test/plots/confusion_matrix.png", "matrix")
+        self.put(
+            self.first + "val/per_image.csv",
+            "prediction_path,failure_path\npredictions/sample.jpg,failures/clean/sample.jpg\n",
+        )
         self.put("reproducibility/split_manifest.csv", "split,stem\nval,example\n")
         for name in (
             "_work/recover.txt",
+            "_work/smoke/experiments/E06/results.csv",
+            "experiments/unknown/results.csv",
+            "debug.json",
+            self.first + "train/results.png",
+            self.first + "train_batch2162.jpg",
+            self.first + "val_batch1_pred.jpg",
+            self.first + "labels.jpg",
+            self.first + "MaskF1_curve.png",
+            self.first + "val/plots/val_batch0_labels.jpg",
+            self.first + "val/predictions/stale.jpg",
+            self.first + "val/failures/dark/stale.jpg",
+            self.first + "val/old/metrics.json",
+            self.first + "weights/live24.pt",
+            self.first + "test2/metrics.json",
             "data/train.csv",
             ".hide.json",
             self.first + "val/cache/metrics.json",
@@ -66,8 +87,8 @@ class PackageTests(unittest.TestCase):
             self.put(name, "ignore")
         self.put(self.first + "val/predictions/sample.jpg", "overlay")
         self.put(self.first + "val/failures/clean/sample.jpg", "missed")
-        self.put("oversized.log", "")
-        with (self.batch_dir / "oversized.log").open("r+b") as f:
+        self.put("pipeline.log", "")
+        with (self.batch_dir / "pipeline.log").open("r+b") as f:
             f.truncate(archive.MAX_RESULT_BYTES + 1)
 
     def put(self, name, text):
@@ -152,16 +173,18 @@ class PackageTests(unittest.TestCase):
         """Partition results and weights and exclude work, data, temporary files and links."""
         outside = self.root / "outside.log"
         outside.write_text("not part of run", encoding="utf-8")
-        os.link(outside, self.batch_dir / "hardlink.log")
+        os.link(outside, self.batch_dir / self.first / "train.log")
         try:
-            (self.batch_dir / "symlink.log").symlink_to(outside)
+            (self.batch_dir / self.first / "args.yaml").symlink_to(outside)
         except OSError:
             pass  # Creating symlinks can require Windows developer mode or elevated privileges.
         dest = self.batch_dir / "deliveries"
         dest.mkdir()
         self.put("deliveries/unrelated.json", "not part of this run")
-        results_path, weights_path = archive.package(self.batch_dir, dest, "split")
-        results, weights = self.members(results_path), self.members(weights_path)
+        analysis_path, visuals_path, weights_path = archive.package(self.batch_dir, dest, "split")
+        self.assertEqual(analysis_path.name, "batch-01_analysis.tar.gz")
+        self.assertEqual(visuals_path.name, "batch-01_visuals.tar.gz")
+        results, visuals, weights = map(self.members, (analysis_path, visuals_path, weights_path))
         self.assertEqual(
             results,
             {
@@ -169,11 +192,14 @@ class PackageTests(unittest.TestCase):
                 "MANIFEST.sha256",
                 "reproducibility/split_manifest.csv",
                 self.failed + "train.log",
-                self.first + "train/results.png",
-                self.first + "val/predictions/sample.jpg",
-                self.first + "val/failures/clean/sample.jpg",
+                self.first + "results.csv",
+                self.first + "val/per_image.csv",
             }
-            | {p.relative_to(self.batch_dir).as_posix() for p in self.batch_dir.glob("experiments/*/*/metrics.json")}
+            | {
+                p.relative_to(self.batch_dir).as_posix()
+                for p in self.batch_dir.glob("experiments/*/[vt]*/metrics.json")
+                if p.parent.name in archive.SPLITS
+            }
             | {p.relative_to(self.batch_dir).as_posix() for p in self.batch_dir.glob("experiments/*/*/robustness.csv")},
         )
         self.assertEqual(
@@ -181,12 +207,72 @@ class PackageTests(unittest.TestCase):
             {"MANIFEST.sha256", "weights_index.json", self.failed + "weights/last.pt"}
             | {self.first + f"weights/{name}.pt" for name in ("best", "best_mask", "last")},
         )
-        self.assertEqual(self.members(archive.package(self.batch_dir, dest, "all")[0]), results | weights)
-        for mode, expected in (("results", results), ("weights", weights)):
+        self.assertEqual(
+            visuals,
+            {
+                "MANIFEST.sha256",
+                self.first + "results.png",
+                self.first + "val/plots/MaskPR_curve.png",
+                self.first + "test/plots/confusion_matrix.png",
+                self.first + "val/predictions/sample.jpg",
+                self.first + "val/failures/clean/sample.jpg",
+            },
+        )
+        self.assertEqual(self.members(archive.package(self.batch_dir, dest, "all")[0]), results | visuals | weights)
+        for mode, expected in (
+            ("analysis", results),
+            ("visuals", visuals),
+            ("results", results | visuals),
+            ("weights", weights),
+        ):
             self.assertEqual(self.members(archive.package(self.batch_dir, self.root / mode, mode)[0]), expected)
         self.assertIn("batch-01", (dest / "batch-01_split_RUN_SUMMARY.txt").read_text(encoding="utf-8"))
         with self.assertRaises(ValueError):
             archive.package(self.batch_dir, dest, "bogus")
+
+    def test_training_defaults(self):
+        """Formal runs package only analysis; an explicit mode can opt a standalone smoke run into packaging."""
+        from argparse import Namespace
+
+        from scripts.fce_seg.train import _finish, _settings
+
+        args = Namespace(
+            data_root=self.root, weights_dir=self.root, device="cpu", val_only=False, pack=None, suite="full"
+        )
+        args.batch = args.workers = args.imgsz = args.epochs = None
+        self.assertEqual(_settings(args)["pack"], "analysis")
+        args.suite = "smoke"
+        self.assertIsNone(_settings(args)["pack"])
+        self.put("pipeline.log", "")
+        with patch.object(archive, "package", side_effect=AssertionError("unexpected archive")):
+            self.assertEqual(_finish(self.batch_dir, self.status, None, False), 1)
+        self.assertTrue(archive.summary_ready(self.batch_dir))
+        (self.batch_dir / "summary.csv").unlink()
+        self.assertFalse(archive.summary_ready(self.batch_dir))
+        args.pack = "split"
+        self.assertEqual(_settings(args)["pack"], "split")
+
+    def test_repack_old_split_defaults_to_analysis(self):
+        """A previous split batch should not repack heavy artifacts or start a worker on --pack-only."""
+        from scripts.fce_seg.train import main
+
+        self.put("config.json", '{"suite":"full", "pack":"split"}')
+        self.status["tasks"].pop(Path(self.failed).name)
+        self.put("status.json", json.dumps(self.status))
+        log = self.put("pipeline.log", "previous batch")
+        archive.summarize(self.batch_dir)
+        args = patch.object(sys, "argv", ["train.py", "--pack-only", str(self.batch_dir)])
+        with args, patch("scripts.fce_seg.train._queue") as queue, patch.object(archive, "summarize") as summarize:
+            self.assertEqual(main(), 0)
+            queue.assert_not_called()
+            summarize.assert_not_called()
+        self.assertEqual(log.read_text(encoding="utf-8"), "previous batch")
+        paths = list((self.root / "packages").glob("batch-01*.tar.gz"))
+        self.assertEqual([p.name for p in paths], ["batch-01_analysis.tar.gz"])
+        members = self.members(paths[0])
+        self.assertIn("summary.xlsx", members)
+        self.assertNotIn("comparison_test.svg", members)
+        self.assertFalse(any(name.endswith((".jpg", ".pt", ".png")) for name in members))
 
     def test_collision_and_failed_verification(self):
         """Do not publish any artifacts on validation failure or overwrite unrelated files."""

@@ -88,7 +88,7 @@ def _settings(args) -> dict:
         "train": train,
         "weights_dir": str(args.weights_dir.resolve()),
         "data_root": str(args.data_root.resolve()),
-        "pack": args.pack or "split",
+        "pack": args.pack or (None if args.suite == "smoke" else "analysis"),
         "test": args.suite != "smoke" and not args.val_only,
         "fuse_mode": "legacy",
     }
@@ -284,8 +284,26 @@ def _exclusive(run: Path):
         yield (lock.fileno(),) if os.name == "posix" else ()
 
 
+def _finish(run: Path, state: dict, mode: str | None, repack: bool) -> int:
+    """Refresh missing reports and publish requested tiers without appending to historical logs."""
+    from scripts.fce_seg.package import package, summarize, summary_ready
+
+    tasks = state["tasks"]
+    complete = sum(t["status"] == "COMPLETED" for t in tasks.values())
+    if not repack:
+        _log(run, f"Completed {complete}/{len(tasks)}; " + ("building archives" if mode else "no archive"))
+    if not repack or (mode != "weights" and not summary_ready(run)):
+        summarize(run)
+    if mode:
+        for path in package(run, run.parent.parent / "packages", mode):
+            if repack:
+                print(path)
+            else:
+                _log(run, str(path))
+    return int(complete != len(tasks))
+
+
 def _run(args) -> int:
-    from scripts.fce_seg.package import package, summarize
 
     existing = args.resume_run or args.pack_only
     if existing:
@@ -303,8 +321,8 @@ def _run(args) -> int:
         _save(run / "status.json", {"batch_id": run.name, "tasks": build_plan(args.suite)})
     with _exclusive(run) as lock_fds:
         state = _load(run / "status.json")
-        _log(run, f"Batch {run} ({len(state['tasks'])} tasks)")
         if not args.pack_only:
+            _log(run, f"Batch {run} ({len(state['tasks'])} tasks)")
             _prepare(run, config, state, bool(existing))
             if args.prepare_only:
                 _log(run, "Prepared only. Inspect reproducibility/, then use --resume-run with this directory.")
@@ -320,16 +338,15 @@ def _run(args) -> int:
                 if shutil.disk_usage(run).free < required + 2 * 1024**3:
                     raise OSError("Insufficient disk space for the scheduled checkpoints and archives")
             _queue(run, config, state, lock_fds)
-        complete = sum(t["status"] == "COMPLETED" for t in state["tasks"].values())
-        _log(run, f"Completed {complete}/{len(state['tasks'])}; building archives")
-        summarize(run)
-        for path in package(run, run.parent.parent / "packages", args.pack or config["pack"]):
-            _log(run, str(path))
-        return int(complete != len(state["tasks"]))
+        # Repacking an older batch must not implicitly reuse its frozen pack=split.
+        mode = args.pack or ("analysis" if args.pack_only else config["pack"])
+        return _finish(run, state, mode, bool(args.pack_only))
 
 
 def main() -> int:
     """Parse the public CLI or dispatch an isolated internal worker."""
+    from scripts.fce_seg.package import PACK_MODES
+
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--resume-run", type=Path)
@@ -344,7 +361,11 @@ def main() -> int:
     parser.add_argument("--device", default="0", help="One CUDA index or cpu")
     for key in ("batch", "workers", "epochs", "imgsz"):
         parser.add_argument(f"--{key}", type=int)
-    parser.add_argument("--pack", choices=("split", "results", "weights", "all"))
+    parser.add_argument(
+        "--pack",
+        choices=PACK_MODES,
+        help="Default: analysis only, no archive for standalone smoke; split creates three archives",
+    )
     args = parser.parse_args()
     os.environ.update(FCE_FUSE_MODE="legacy", YOLO_OFFLINE="true", YOLO_AUTOINSTALL="false", MPLBACKEND="Agg")
     if (args.resume_run or args.pack_only) and any(
