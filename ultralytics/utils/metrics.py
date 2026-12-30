@@ -245,6 +245,10 @@ def bbox_wiou(
         Wise-IoU: Bounding Box Regression Loss with Dynamic Focusing Mechanism
         https://arxiv.org/abs/2301.10051
     """
+    # Compute in FP32 when inputs are low precision to avoid overflow in squared center distance.
+    if box1.dtype in (torch.float16, torch.bfloat16) or box2.dtype in (torch.float16, torch.bfloat16):
+        box1, box2 = box1.float(), box2.float()
+
     # Get the coordinates of bounding boxes
     if xywh:  # transform from xywh to xyxy
         (x1, y1, w1, h1), (x2, y2, w2, h2) = box1.chunk(4, -1), box2.chunk(4, -1)

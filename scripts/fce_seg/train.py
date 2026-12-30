@@ -25,22 +25,44 @@ SPEC = HERE / "experiments.yaml"
 sys.path.insert(0, str(ROOT))
 
 
+SUITE_EXPERIMENTS = {
+    "smoke": {"E06"},
+    "core": {f"E{i:02d}" for i in range(1, 7)},
+    "standard": {f"E{i:02d}" for i in range(1, 12)},
+    "full": {f"E{i:02d}" for i in range(1, 12)},
+    "fce26": {f"E{i:02d}" for i in range(12, 17)},
+}
+VALID_IOU_TYPES = {"CIoU", "DIoU", "GIoU", "WIoU"}
+
+
 def build_plan(suite: str) -> dict:
     """Expand the fixed experiment matrix in deterministic order without duplicating seed 42."""
+    if suite not in SUITE_EXPERIMENTS:
+        raise ValueError(f"Unknown suite {suite!r}; expected one of {tuple(SUITE_EXPERIMENTS)}")
     spec = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
     tasks = {}
-    subset = {"smoke": {"E06"}, "core": {"E01", "E02", "E03", "E04", "E05", "E06"}}.get(suite)
-    for seed in spec["seeds"] if suite == "full" else spec["seeds"][:1]:
-        for code, (model, stage) in spec["experiments"].items():
-            if subset is not None and code not in subset:
+    subset = SUITE_EXPERIMENTS[suite]
+    seeds = spec["seeds"] if suite in {"full", "fce26"} else spec["seeds"][:1]
+    for seed in seeds:
+        for code, entry in spec["experiments"].items():
+            if code not in subset:
                 continue
+            if len(entry) == 2:
+                model, stage = entry
+                iou_type = "WIoU" if "-fce-" in model else "CIoU"
+            elif len(entry) == 3:
+                model, stage, iou_type = entry
+            else:
+                raise ValueError(f"Invalid experiment spec for {code}: {entry!r}")
+            if iou_type not in VALID_IOU_TYPES:
+                raise ValueError(f"Invalid iou_type {iou_type!r} for {code}")
             name = f"{code}_{model.replace('-', '_')}_{stage}_seed{seed}"
             tasks[name] = {
                 "experiment": code,
                 "model": f"{model}.yaml",
                 "source": model.replace("-fce", "") + ".pt",
                 "seed": seed,
-                "iou_type": "WIoU" if "-fce-" in model else "CIoU",
+                "iou_type": iou_type,
                 "fce_augment": stage,
                 "status": "PENDING",
             }
@@ -144,8 +166,10 @@ def _prepare(run: Path, config: dict, state: dict, resume: bool):
     _environment(env_dir, config["train"]["device"])
     files = [*HERE.glob("*.py"), SPEC, *ROOT.glob("ultralytics/**/*.py"), run / "config.json"]
     configs = [
-        *ROOT.glob("ultralytics/cfg/models/11/yolo11*seg.yaml"),
+        ROOT / "ultralytics/cfg/models/11/yolo11-seg.yaml",
+        ROOT / "ultralytics/cfg/models/11/yolo11-fce-seg.yaml",
         ROOT / "ultralytics/cfg/models/26/yolo26-seg.yaml",
+        ROOT / "ultralytics/cfg/models/26/yolo26-fce-seg.yaml",
     ]
     files.extend(configs)
     files.append(ROOT / "ultralytics/cfg/default.yaml")
@@ -220,13 +244,14 @@ def _launch(run: Path, name: str, phase: str, *, lock_fds: tuple[int, ...]):
 
 def _queue(run: Path, config: dict, state: dict, lock_fds: tuple[int, ...] = ()):
     tasks = state["tasks"]
-    # Exercise both large model families at the requested resolution before starting the long queue.
+    # Exercise the key model/loss paths at the requested resolution before starting the long queue.
     if config["suite"] != "smoke" and not state.get("smoke_passed"):
         smoke = run / "_work/smoke"
         smoke.mkdir(exist_ok=True)
-        probes = {
-            name: task for name, task in tasks.items() if task["experiment"] in {"E06", "E10"} and task["seed"] == 42
-        }
+        probe_ids = {"E13", "E14", "E16"} if config["suite"] == "fce26" else {"E06", "E10"}
+        probes = {name: task for name, task in tasks.items() if task["experiment"] in probe_ids and task["seed"] == 42}
+        if not probes:
+            raise ValueError(f"No preflight probes matched suite {config['suite']!r} ({sorted(probe_ids)})")
         _save(smoke / "status.json", {"tasks": probes})
         quick = dict(config, suite="smoke", train=dict(config["train"], epochs=1, close_mosaic=0, save_period=-1))
         _save(smoke / "config.json", quick)
@@ -354,7 +379,7 @@ def main() -> int:
     action.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--val-only", action="store_true", help="Do not open the held-out test set")
-    parser.add_argument("--suite", choices=("smoke", "core", "standard", "full"), default="full")
+    parser.add_argument("--suite", choices=("smoke", "core", "standard", "full", "fce26"), default="full")
     parser.add_argument("--data-root", type=Path, help="250126_dataset/origin")
     parser.add_argument("--weights-dir", type=Path)
     parser.add_argument("--output-root", type=Path, default=Path.home() / "fce-workspace/runs")

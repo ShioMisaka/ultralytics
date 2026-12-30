@@ -294,6 +294,129 @@ class PackageTests(unittest.TestCase):
         self.assertTrue((dest / "batch-02_split_RUN_SUMMARY.txt").exists())
         self.assertEqual(occupied.read_text(encoding="utf-8"), "unrelated")
 
+    def test_fce26_three_seed_contrasts_and_config_whitelist(self):
+        """Verify three-seed pairing, interaction math, missing/awaiting states, direction tags, and YAML snapshot."""
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            self.skipTest("openpyxl is not installed")
+        from scripts.fce_seg.train import build_plan
+
+        run = self.root / "runs/fce26_batch"
+        tasks = build_plan("fce26")
+        scenarios = ("clean", "dark", "shadow", "full_noise_medium", "full_noise_heavy", "lines", "bars", "dark_noise")
+        base_vals = {"E12": 0.70, "E13": 0.90, "E14": 0.85, "E15": 0.80, "E16": 0.75}
+        seed_off = {42: 0.00, 123: 0.02, 2026: 0.04}
+        for name, meta in tasks.items():
+            meta["status"] = "COMPLETED"
+            exp, seed = meta["experiment"], meta["seed"]
+            for split, sp_off in (("val", 0.01), ("test", 0.0)):
+                folder = run / "experiments" / name / split
+                folder.mkdir(parents=True)
+                v = round(base_vals[exp] + seed_off[seed] + sp_off, 6)
+                (folder / "metrics.json").write_text(
+                    json.dumps(
+                        {"mask_map": v, "inference_ms": 10.0 + seed_off[seed], "n_missed": 1 if exp == "E12" else 0}
+                    ),
+                    encoding="utf-8",
+                )
+                lines = ["scenario,mask_iou,n_missed"]
+                for s in scenarios:
+                    lines.append(f"{s},{v},{1 if exp == 'E12' else 0}")
+                (folder / "robustness.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (run / "status.json").write_text(json.dumps({"batch_id": "fce26-01", "tasks": tasks}), encoding="utf-8")
+        (run / "reproducibility/model_configs").mkdir(parents=True)
+        for cfg_name in ("yolo11-seg.yaml", "yolo11-fce-seg.yaml", "yolo26-seg.yaml", "yolo26-fce-seg.yaml"):
+            (run / "reproducibility/model_configs" / cfg_name).write_text("nc: 80\n", encoding="utf-8")
+        archive.summarize(run)
+        with (run / "fce26_seed_rows.csv").open(encoding="utf-8-sig", newline="") as f:
+            srows = list(csv.DictReader(f))
+        self.assertEqual(len(srows), 15 * 2 * 8)
+        self.assertEqual({r["iou_type"] for r in srows if r["experiment"] == "E15"}, {"CIoU"})
+        self.assertEqual({r["iou_type"] for r in srows if r["experiment"] == "E16"}, {"WIoU"})
+        self.assertEqual({r["architecture"] for r in srows if r["experiment"] == "E16"}, {"official"})
+        self.assertEqual({r["architecture"] for r in srows if r["experiment"] == "E13"}, {"fce"})
+        with (run / "fce26_contrasts.csv").open(encoding="utf-8-sig", newline="") as f:
+            crows = list(csv.DictReader(f))
+        # E13-E16 on mask_map test/clean: 0.90-0.75 = 0.15 for all 3 seeds -> mean 0.15, std 0.0
+        s_row = next(
+            r
+            for r in crows
+            if (r["contrast"], r["split"], r["scenario"], r["metric"], r["row_type"])
+            == ("structure_fce_wiou_vs_off_wiou", "test", "clean", "mask_map", "summary")
+        )
+        self.assertEqual((s_row["status"], s_row["n_valid"], s_row["n_expected"]), ("ok", "3", "3"))
+        self.assertAlmostEqual(float(s_row["mean"]), 0.15)
+        self.assertAlmostEqual(float(s_row["std"]), 0.0)
+        self.assertEqual(s_row["direction"], "higher_is_better")
+        # Latency and miss counts tagged lower_is_better.
+        lat_row = next(
+            r
+            for r in crows
+            if (r["contrast"], r["split"], r["scenario"], r["metric"], r["row_type"])
+            == ("augment_fce26m_all_vs_none", "test", "clean", "inference_ms", "summary")
+        )
+        self.assertEqual(lat_row["direction"], "lower_is_better")
+        # Missing historical experiments must be explicitly awaiting_history, never zero-filled.
+        inter_row = next(
+            r
+            for r in crows
+            if (r["contrast"], r["split"], r["scenario"], r["metric"], r["row_type"])
+            == ("interaction_2x2", "test", "clean", "mask_map", "summary")
+        )
+        self.assertEqual(
+            (inter_row["status"], inter_row["mean"], inter_row["missing_experiments"]), ("awaiting_history", "", "E10")
+        )
+        # Analysis archive must include yolo26-fce-seg.yaml and both new CSVs.
+        members = self.members(archive.package(run, self.root / "fce26-pkg", "analysis")[0])
+        self.assertTrue(
+            {
+                "fce26_seed_rows.csv",
+                "fce26_contrasts.csv",
+                "reproducibility/model_configs/yolo26-fce-seg.yaml",
+            }
+            <= members
+        )
+
+        # Combined batch with historical E10 and one missing E15 seed checks exact 2x2 interaction and partial counts.
+        combo = self.root / "runs/combo"
+        combo_tasks = {**tasks}
+        e10_vals = {42: 0.60, 123: 0.62, 2026: 0.64}
+        for seed, v10 in e10_vals.items():
+            tname = f"E10_yolo26m_seg_all_seed{seed}"
+            combo_tasks[tname] = {
+                "experiment": "E10",
+                "model": "yolo26m-seg.yaml",
+                "source": "yolo26m-seg.pt",
+                "seed": seed,
+                "iou_type": "CIoU",
+                "fce_augment": "all",
+                "status": "COMPLETED",
+            }
+            d = combo / "experiments" / tname / "test"
+            d.mkdir(parents=True)
+            (d / "metrics.json").write_text(json.dumps({"mask_map": v10}), encoding="utf-8")
+        # Copy E12-E16 test metrics, mark E15 seed 2026 FAILED.
+        for name, meta in tasks.items():
+            dst = combo / "experiments" / name / "test"
+            dst.mkdir(parents=True)
+            (dst / "metrics.json").write_bytes((run / "experiments" / name / "test/metrics.json").read_bytes())
+            if meta["experiment"] == "E15" and meta["seed"] == 2026:
+                combo_tasks[name] = {**meta, "status": "FAILED"}
+        (combo / "status.json").write_text(json.dumps({"batch_id": "combo-01", "tasks": combo_tasks}), encoding="utf-8")
+        archive.summarize(combo)
+        with (combo / "fce26_contrasts.csv").open(encoding="utf-8-sig", newline="") as f:
+            ccrows = list(csv.DictReader(f))
+        # Interaction: (E13 - E15) - (E16 - E10) = (0.90 - 0.80) - (0.75 - 0.60) = 0.10 - 0.15 = -0.05
+        ci = next(
+            r
+            for r in ccrows
+            if (r["contrast"], r["split"], r["scenario"], r["metric"], r["row_type"])
+            == ("interaction_2x2", "test", "clean", "mask_map", "summary")
+        )
+        self.assertEqual((ci["status"], ci["n_valid"], ci["n_expected"]), ("partial", "2", "3"))
+        self.assertAlmostEqual(float(ci["mean"]), -0.05)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

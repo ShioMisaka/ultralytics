@@ -341,6 +341,213 @@ class TestFCEPretrained(unittest.TestCase):
         trainer.args.resume = str(self.tmp / "missing.pt")
         with self.assertRaises(FileNotFoundError):
             trainer.check_resume({})
+        # Cross-family rejections: YOLO11 <-> YOLO26-FCE and YOLO26 <-> YOLO11-FCE.
+        source26 = SegmentationModel("yolo26n-seg.yaml", verbose=False)
+        trainer.resume = False
+        with self.assertRaisesRegex(ValueError, "yolo26-seg.yaml architecture"):
+            trainer.get_model("yolo26n-fce-seg.yaml", weights=source, verbose=False)
+        with self.assertRaisesRegex(ValueError, "yolo11-seg.yaml architecture"):
+            trainer.get_model("yolo11n-fce-seg.yaml", weights=source26, verbose=False)
+        with self.assertRaisesRegex(ValueError, "same-scale"):
+            trainer.get_model("yolo26m-fce-seg.yaml", weights=source26, verbose=False)
+        # Reject fused or non-80-class official YOLO26 source.
+        source26_2 = SegmentationModel("yolo26n-seg.yaml", nc=2, verbose=False)
+        with self.assertRaisesRegex(ValueError, "80 classes"):
+            trainer.get_model("yolo26n-fce-seg.yaml", weights=source26_2, verbose=False)
+        source26_fused = SegmentationModel("yolo26n-seg.yaml", verbose=False)
+        source26_fused.fuse()
+        with self.assertRaisesRegex(ValueError, "dual-head|unfused"):
+            trainer.get_model("yolo26n-fce-seg.yaml", weights=source26_fused, verbose=False)
+        # Reject standard YOLO26 checkpoint on resume=True.
+        trainer.resume = True
+        with self.assertRaisesRegex(ValueError, "yolo26-fce-seg.yaml architecture"):
+            trainer.get_model("yolo26n-fce-seg.yaml", weights=source26, verbose=False)
+
+    def test_yolo26_fce_transfer_dual_branch_resume_and_guards(self):
+        """Verify semantic transfer for YOLO26-FCE s/m, dual-branch WIoU resume, and strict missing-state rejection."""
+        from scripts.fce_seg.worker import _restore_live, train_one
+        from ultralytics.utils.loss import E2ELoss
+
+        folder, config, data = self._queue_fixture()
+        for scale in ("s", "m"):
+            src = SegmentationModel(f"yolo26{scale}-seg.yaml", verbose=False)
+            src.names.update({0: "a", 1: "b"})
+            sentinels = {
+                ("model.4.cv2.conv.weight", "model.4.cv2.conv.weight"): 0.03125,
+                ("model.5.conv.weight", "model.6.conv.weight"): 0.0625,
+                ("model.6.cv2.conv.weight", "model.7.cv2.conv.weight"): 0.09375,
+                ("model.7.conv.weight", "model.9.conv.weight"): 0.125,
+                ("model.23.cv2.0.2.bias", "model.25.cv2.0.2.bias"): 0.1875,
+                ("model.23.one2one_cv2.0.2.bias", "model.25.one2one_cv2.0.2.bias"): 0.21875,
+                ("model.23.cv4.0.2.bias", "model.25.cv4.0.2.bias"): 0.25,
+                ("model.23.one2one_cv4.0.2.bias", "model.25.one2one_cv4.0.2.bias"): 0.28125,
+                ("model.23.proto.upsample.bias", "model.25.proto.upsample.bias"): 0.3125,
+                ("model.23.proto.semseg.0.conv.weight", "model.25.proto.semseg.0.conv.weight"): 0.34375,
+            }
+            with torch.no_grad():
+                sd = src.state_dict()
+                for (sk, _), val in sentinels.items():
+                    sd[sk].view(-1)[0] = val
+                sd["model.23.cv3.0.2.bias"].fill_(0.75)
+                sd["model.23.one2one_cv3.0.2.bias"].fill_(0.75)
+                sd["model.23.proto.semseg.2.bias"].fill_(0.75)
+            save_dir = self.tmp / f"transfer_{scale}"
+            save_dir.mkdir()
+            trainer = object.__new__(FCETrainer)
+            trainer.data = {"nc": 2, "channels": 3}
+            trainer.args = get_cfg()
+            trainer.save_dir = save_dir
+            trainer.resume = False
+            dst = trainer.get_model(f"yolo26{scale}-fce-seg.yaml", weights=src, verbose=False)
+            dst_sd = dst.state_dict()
+            for (_, dk), val in sentinels.items():
+                self.assertEqual(dst_sd[dk].view(-1)[0].item(), val, f"{scale}:{dk}")
+            self.assertEqual(dst_sd["model.25.cv3.0.2.bias"].numel(), 2)
+            self.assertEqual(dst_sd["model.25.one2one_cv3.0.2.bias"].numel(), 2)
+            self.assertEqual(dst_sd["model.25.proto.semseg.2.bias"].numel(), 2)
+            self.assertFalse(torch.any(dst_sd["model.25.cv3.0.2.bias"] == 0.75))
+            self.assertFalse(torch.any(dst_sd["model.25.one2one_cv3.0.2.bias"] == 0.75))
+            self.assertFalse(torch.any(dst_sd["model.25.proto.semseg.2.bias"] == 0.75))
+            report = json.loads((save_dir / "weight_transfer.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["mode"], report["family"], report["scale"]), ("standard_to_fce", "yolo26", scale))
+            skipped = {e["target"]: e["reason"] for e in report["skipped"] if e["target"]}
+            self.assertEqual(report["transferred"] + len(skipped), report["target_tensors"])
+            self.assertEqual(skipped["model.25.cv3.0.2.bias"], "class_logits")
+            self.assertEqual(skipped["model.25.one2one_cv3.0.2.bias"], "class_logits")
+            self.assertEqual(skipped["model.25.proto.semseg.2.bias"], "semseg_logits")
+            self.assertEqual(skipped["model.14.w"], "concat_replaced_by_bifpn")
+
+        # Real 2-epoch interrupt + resume test for YOLO26-FCE + WIoU with fixed-input loss check.
+        source = self.tmp / "yolo26n-seg.pt"
+        YOLO("yolo26n-seg.yaml").save(source)
+        task = {
+            "model": "yolo26n-fce-seg.yaml",
+            "source": source.name,
+            "seed": 42,
+            "fce_augment": "all",
+            "iou_type": "WIoU",
+        }
+        original = FCETrainer.run_callbacks
+        captured: dict[str, Any] = {}
+        fixed_batch = {
+            "img": torch.randn(2, 3, 64, 64),
+            "batch_idx": torch.tensor([0, 1]),
+            "cls": torch.tensor([[0.0], [1.0]]),
+            "bboxes": torch.tensor([[0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]]),
+            "masks": torch.ones(2, 16, 16),
+            "sem_masks": torch.zeros(2, 16, 16, dtype=torch.long),
+        }
+
+        def interrupt(trainer, event):
+            if event == "on_model_save":
+                crit = trainer.model.criterion
+                self.assertIsInstance(crit, E2ELoss)
+                captured["o2m"] = crit.one2many.bbox_loss._wiou_loss_mean
+                captured["o2o"] = crit.one2one.bbox_loss._wiou_loss_mean
+                captured["updates"] = crit.updates
+                captured["o2m_gain"] = crit.o2m
+                captured["o2o_gain"] = crit.o2o
+                captured["weight"] = trainer.model.model[0].conv.weight.detach().clone()
+                with torch.no_grad():
+                    trainer.model.train()
+                    o2m_copy, o2o_copy = captured["o2m"], captured["o2o"]
+                    captured["next_loss"] = trainer.model.loss(fixed_batch)[0].detach().clone()
+                    crit.one2many.bbox_loss._wiou_loss_mean = o2m_copy
+                    crit.one2one.bbox_loss._wiou_loss_mean = o2o_copy
+                raise InterruptedError("after epoch 0")
+            original(trainer, event)
+
+        with patch.object(FCETrainer, "run_callbacks", interrupt), self.assertRaises(InterruptedError):
+            train_one(folder, task, config, data)
+
+        live_path = folder / "weights/live0.pt"
+        live_backup = live_path.read_bytes()
+        # Missing/corrupted dual-branch states must be rejected loudly without deleting live0.pt.
+        raw_live = torch.load(live_path, map_location="cpu", weights_only=True)
+        for label, bad_patch in (
+            ("missing_dict", {k: v for k, v in raw_live.items() if k != "wiou_branches"}),
+            ("missing_o2o", {**raw_live, "wiou_branches": {"one2many": 0.5}}),
+            ("nan_o2m", {**raw_live, "wiou_branches": {"one2many": float("nan"), "one2one": 0.5}}),
+            ("neg_o2o", {**raw_live, "wiou_branches": {"one2many": 0.5, "one2one": -0.1}}),
+            ("wrong_updates", {**raw_live, "e2e_updates": 99}),
+        ):
+            torch.save(bad_patch, live_path)
+            with self.assertRaises(ValueError, msg=label):
+                fake_model = SegmentationModel("yolo26n-fce-seg.yaml", nc=2, verbose=False)
+                fake_model.__dict__["args"] = get_cfg(overrides={"iou_type": "WIoU", "epochs": 2})
+                fake_model.criterion = cast(E2ELoss, fake_model.init_criterion())
+                fake_model.criterion.updates = 0
+                fake_model.criterion.update()
+                fake_trainer = type("T", (), {"start_epoch": 1, "wdir": live_path.parent, "model": fake_model})()
+                _restore_live(fake_trainer)
+            self.assertTrue(live_path.is_file(), label)
+        live_path.write_bytes(live_backup)
+
+        def verify(trainer, event):
+            original(trainer, event)
+            if event == "on_train_start":
+                crit = trainer.model.criterion
+                self.assertEqual(crit.updates, captured["updates"])
+                self.assertEqual(crit.o2m, captured["o2m_gain"])
+                self.assertEqual(crit.o2o, captured["o2o_gain"])
+                self.assertEqual(crit.one2many.bbox_loss._wiou_loss_mean, captured["o2m"])
+                self.assertEqual(crit.one2one.bbox_loss._wiou_loss_mean, captured["o2o"])
+                torch.testing.assert_close(trainer.model.model[0].conv.weight, captured["weight"], rtol=0, atol=0)
+                with torch.no_grad():
+                    trainer.model.train()
+                    recomputed = trainer.model.loss(fixed_batch)[0].detach()
+                    crit.one2many.bbox_loss._wiou_loss_mean = captured["o2m"]
+                    crit.one2one.bbox_loss._wiou_loss_mean = captured["o2o"]
+                torch.testing.assert_close(recomputed, captured["next_loss"], rtol=1e-5, atol=1e-5)
+
+        with patch.object(FCETrainer, "run_callbacks", verify):
+            train_one(folder, task, config, data)
+        self.assertTrue(json.loads((folder / "training.json").read_text())["resumed"])
+        saved = torch.load(folder / "weights/best_mask.pt", map_location="cpu", weights_only=False)
+        self.assertIsNone(saved["model"].model[5]._last_output)
+
+        # Verify backward-compatible restore for legacy YOLO11 WIoU and legacy YOLO26 CIoU live files.
+        legacy_dir = self.tmp / "legacy_live"
+        legacy_dir.mkdir()
+        y11 = SegmentationModel("yolo11n-fce-seg.yaml", nc=2, verbose=False)
+        y11.__dict__["args"] = get_cfg(overrides={"iou_type": "WIoU", "epochs": 2})
+        y11.criterion = cast(v8SegmentationLoss, y11.init_criterion())
+        torch.save({"epoch": 0, "state": y11.state_dict(), "wiou": 0.42}, legacy_dir / "live0.pt")
+        _restore_live(type("T", (), {"start_epoch": 1, "wdir": legacy_dir, "model": y11})())
+        self.assertEqual(y11.criterion.bbox_loss._wiou_loss_mean, 0.42)
+        y26 = SegmentationModel("yolo26n-seg.yaml", nc=2, verbose=False)
+        y26.__dict__["args"] = get_cfg(overrides={"iou_type": "CIoU", "epochs": 2})
+        y26.criterion = cast(E2ELoss, y26.init_criterion())
+        y26.criterion.updates = 0
+        y26.criterion.update()
+        torch.save({"epoch": 0, "state": y26.state_dict(), "wiou": None}, legacy_dir / "live0.pt")
+        _restore_live(type("T", (), {"start_epoch": 1, "wdir": legacy_dir, "model": y26})())
+        self.assertEqual(y26.criterion.updates, 1)
+
+        # Verify E15 (YOLO26-FCE + CIoU) and E16 (official YOLO26 + WIoU) honor configured iou_type.
+        for label, mdl, iou in (("e15", "yolo26n-fce-seg.yaml", "CIoU"), ("e16", "yolo26n-seg.yaml", "WIoU")):
+            f = self.tmp / f"exp_{label}"
+            c = {**config, "train": {**config["train"], "epochs": 1}}
+            t = {"model": mdl, "source": source.name, "seed": 42, "fce_augment": "all", "iou_type": iou}
+            seen: list[str] = []
+            cls = (
+                FCETrainer
+                if "-fce-" in mdl
+                else __import__(
+                    "ultralytics.models.yolo.segment.train", fromlist=["SegmentationTrainer"]
+                ).SegmentationTrainer
+            )
+            orig = cls.run_callbacks
+
+            def check_iou(trainer, event, _orig=orig, _seen=seen):
+                if event == "on_model_save":
+                    crit = trainer.model.criterion
+                    _seen.extend([crit.one2many.bbox_loss.iou_type, crit.one2one.bbox_loss.iou_type])
+                _orig(trainer, event)
+
+            with patch.object(cls, "run_callbacks", check_iou):
+                train_one(f, t, c, data)
+            self.assertEqual(seen, [iou, iou], label)
 
 
 if __name__ == "__main__":

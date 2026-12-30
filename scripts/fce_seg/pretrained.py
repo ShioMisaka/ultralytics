@@ -1,5 +1,5 @@
 # Ultralytics AGPL-3.0 License - https://ultralytics.com/license
-"""Train YOLO11-FCE-seg from a local YOLO11-seg checkpoint, or resume without remapping."""
+"""Train YOLO11/YOLO26-FCE-seg from a local same-family checkpoint, or resume without remapping."""
 
 from __future__ import annotations
 
@@ -11,15 +11,22 @@ from typing import Any, cast
 from torch import Tensor, nn
 
 from ultralytics.models.yolo.segment import SegmentationTrainer
-from ultralytics.nn.modules import BiCoordCrossAtt, C3k2, Conv, Segment
+from ultralytics.nn.modules import BiCoordCrossAtt, C3k2, Conv, Segment, Segment26
 from ultralytics.nn.tasks import SegmentationModel, load_checkpoint
 from ultralytics.utils import LOGGER, RANK, ROOT, YAML
 from ultralytics.utils.ops import make_divisible
 
 _CFG_DIR = ROOT / "cfg" / "models"
 _YOLO26 = "yolo26-seg.yaml"
+_YOLO26_FCE = "yolo26-fce-seg.yaml"
 _STANDARD = "yolo11-seg.yaml"
 _FCE = "yolo11-fce-seg.yaml"
+_CONFIG_FAMILY = {
+    _STANDARD: "11",
+    _FCE: "11",
+    _YOLO26: "26",
+    _YOLO26_FCE: "26",
+}
 
 
 def _local_checkpoint(value: str | Path) -> Path:
@@ -32,7 +39,7 @@ def _local_checkpoint(value: str | Path) -> Path:
 
 def _validate_model(model: SegmentationModel, config: str) -> str:
     """Check the checkpoint graph and scaling configuration against the local model YAML."""
-    family = "26" if config == _YOLO26 else "11"
+    family = _CONFIG_FAMILY[config]
     expected = YAML.load(str(_CFG_DIR / family / config))
     cfg = getattr(model, "yaml", {})
     layers = model.model
@@ -68,6 +75,15 @@ def _validate_model(model: SegmentationModel, config: str) -> str:
     depth_ok = len(c3k.m) == max(round(2 * depth), 1)
     if not (width_ok and depth_ok):
         raise ValueError(f"Checkpoint modules do not match the declared {config} scale ({scale})")
+    head_layer = cast(nn.Sequential, layers)[-1]
+    if family == "26" and (
+        not isinstance(head_layer, Segment26)
+        or head_layer.reg_max != 1
+        or any(getattr(head_layer, branch, None) is None for branch in ("one2one_cv2", "one2one_cv3", "one2one_cv4"))
+    ):
+        raise ValueError(f"Expected a dual-head Segment26 (reg_max=1) architecture for {config}")
+    if family == "11" and isinstance(head_layer, Segment26):
+        raise ValueError(f"Unexpected Segment26 head for {config}")
     return scale
 
 
@@ -113,8 +129,12 @@ def _remap_state(source: SegmentationModel, target: SegmentationModel) -> dict[s
             dst_key = f"model.{j}.{name}" if name in dst else None
             if src_key is None or dst_key is None:
                 reason = "missing_in_source" if src_key is None else "missing_in_target"
-            elif i == 23 and name.startswith(("cv3.0.2.", "cv3.1.2.", "cv3.2.2.")):
+            elif i == 23 and name.startswith(
+                ("cv3.0.2.", "cv3.1.2.", "cv3.2.2.", "one2one_cv3.0.2.", "one2one_cv3.1.2.", "one2one_cv3.2.2.")
+            ):
                 reason = "class_logits"  # COCO class indices must not initialize custom class logits.
+            elif i == 23 and name.startswith("proto.semseg.2."):
+                reason = "semseg_logits"  # COCO semantic classes must not initialize custom semantic logits.
             elif src[name].shape != dst[name].shape:
                 reason = "shape_mismatch"
             elif name.startswith(new_norms):
@@ -147,7 +167,7 @@ def _remap_state(source: SegmentationModel, target: SegmentationModel) -> dict[s
 
 
 class FCETrainer(SegmentationTrainer):
-    """Initialize YOLO11-FCE-seg using the same-scale standard 80-class model or an exact FCE checkpoint."""
+    """Initialize YOLO11/YOLO26-FCE-seg using the same-family, same-scale 80-class model or an exact FCE checkpoint."""
 
     def save_model(self):
         """Do not serialize last-batch visualization tensors into the EMA model checkpoint."""
@@ -182,17 +202,21 @@ class FCETrainer(SegmentationTrainer):
             verbose (bool): Whether to print the rebuilt model summary.
         """
         model = super().get_model(cfg=deepcopy(cfg), verbose=verbose)
-        scale = _validate_model(model, _FCE)
+        target_is_26 = isinstance(cast(nn.Sequential, model.model)[-1], Segment26)
+        target_cfg = _YOLO26_FCE if target_is_26 else _FCE
+        std_cfg = _YOLO26 if target_is_26 else _STANDARD
+        family = "yolo26" if target_is_26 else "yolo11"
+        scale = _validate_model(model, target_cfg)
         if weights is None:
             if self.resume:
-                raise ValueError("Resuming requires a YOLO11-FCE-seg checkpoint")
+                raise ValueError(f"Resuming requires a {family.upper()}-FCE-seg checkpoint")
             return model
 
         if not isinstance(weights, SegmentationModel):
-            raise TypeError("Expected a YOLO11 segmentation checkpoint")
+            raise TypeError(f"Expected a {family.upper()} segmentation checkpoint")
         source_cfg = getattr(weights, "yaml", {})
         is_fce = self.resume or any(row[2] == "BiCoordCrossAtt" for row in source_cfg.get("backbone", []))
-        source_scale = _validate_model(weights, _FCE if is_fce else _STANDARD)
+        source_scale = _validate_model(weights, target_cfg if is_fce else std_cfg)
         if source_scale != scale:
             raise ValueError(f"Expected same-scale checkpoint weights ({scale}), got scale {source_scale}")
         source_nc = cast(Segment, cast(nn.Sequential, weights.model)[-1]).nc
@@ -208,6 +232,7 @@ class FCETrainer(SegmentationTrainer):
             count = len(model.state_dict())
             report = {
                 "mode": "fce_checkpoint",
+                "family": family,
                 "transferred": count,
                 "target_tensors": count,
                 "skipped": [],
@@ -215,8 +240,8 @@ class FCETrainer(SegmentationTrainer):
             }
         else:
             if source_nc != 80 or weights.is_fused():
-                raise ValueError("Expected an unfused standard YOLO11-seg checkpoint with 80 classes")
-            report = {"mode": "standard_to_fce", **_remap_state(weights, model)}
+                raise ValueError(f"Expected an unfused standard {family}-seg checkpoint with 80 classes")
+            report = {"mode": "standard_to_fce", "family": family, **_remap_state(weights, model)}
 
         if RANK in {-1, 0}:
             report.update(source=model.pt_path, scale=scale, source_nc=source_nc, target_nc=target_nc)

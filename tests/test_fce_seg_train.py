@@ -20,8 +20,8 @@ class QueueTests(unittest.TestCase):
     """Test frozen task selection and training safeguards."""
 
     def test_plan(self):
-        """Full crosses all eleven comparisons with three seeds, keeping quick checks independent."""
-        for suite, n in (("smoke", 1), ("core", 6), ("standard", 11), ("full", 33)):
+        """New and legacy suites keep exact counts, unique task names, and explicit loss assignments."""
+        for suite, n in (("smoke", 1), ("core", 6), ("standard", 11), ("full", 33), ("fce26", 15)):
             plan = build_plan(suite)
             self.assertEqual(len(plan), n)
             self.assertEqual(len({(x["experiment"], x["seed"]) for x in plan.values()}), n)
@@ -31,9 +31,26 @@ class QueueTests(unittest.TestCase):
         for name in ("E09_yolo26m_seg_none_seed42", "E10_yolo26m_seg_all_seed123", "E11_yolo26s_seg_all_seed2026"):
             self.assertEqual(full[name]["source"], name.split("_")[1] + "-seg.pt")
             self.assertEqual(full[name]["iou_type"], "CIoU")
+        fce26 = build_plan("fce26")
+        self.assertEqual({t["experiment"] for t in fce26.values()}, {"E12", "E13", "E14", "E15", "E16"})
+        self.assertEqual({t["source"] for t in fce26.values()}, {"yolo26m-seg.pt", "yolo26s-seg.pt"})
+        expected = {
+            "E12": ("yolo26m-fce-seg.yaml", "none", "WIoU", "yolo26m-seg.pt"),
+            "E13": ("yolo26m-fce-seg.yaml", "all", "WIoU", "yolo26m-seg.pt"),
+            "E14": ("yolo26s-fce-seg.yaml", "all", "WIoU", "yolo26s-seg.pt"),
+            "E15": ("yolo26m-fce-seg.yaml", "all", "CIoU", "yolo26m-seg.pt"),
+            "E16": ("yolo26m-seg.yaml", "all", "WIoU", "yolo26m-seg.pt"),
+        }
+        for code, (model, stage, iou, source) in expected.items():
+            matched = [t for t in fce26.values() if t["experiment"] == code]
+            self.assertEqual([t["seed"] for t in matched], [42, 123, 2026])
+            for t in matched:
+                self.assertEqual(
+                    (t["model"], t["fce_augment"], t["iou_type"], t["source"]), (model, stage, iou, source)
+                )
 
     def test_preflight_both_families(self):
-        """Check the two largest paths before training, without launching any test-set evaluation."""
+        """Check suite-specific preflight probes block the queue on failure and never run empty."""
         with tempfile.TemporaryDirectory() as tmp, patch("scripts.fce_seg.train._launch") as launch:
             run = Path(tmp)
             (run / "_work").mkdir()
@@ -44,6 +61,19 @@ class QueueTests(unittest.TestCase):
                 _queue(run, {"suite": "full", "train": {}, "test": True}, state)
             self.assertEqual([c.args[1][:3] for c in launch.call_args_list], ["E06", "E10"])
             self.assertFalse(state.get("smoke_passed"))
+
+            launch.reset_mock(side_effect=True)
+            launch.side_effect = [None, None, OSError("E16 preflight failed")]
+            state26 = {"tasks": build_plan("fce26")}
+            with self.assertRaisesRegex(OSError, "E16 preflight failed"):
+                _queue(run, {"suite": "fce26", "train": {}, "test": True}, state26)
+            self.assertEqual([c.args[1][:3] for c in launch.call_args_list], ["E13", "E14", "E16"])
+            self.assertFalse(state26.get("smoke_passed"))
+
+            launch.reset_mock(side_effect=True)
+            with self.assertRaisesRegex(ValueError, "No preflight probes"):
+                _queue(run, {"suite": "fce26", "train": {}, "test": True}, {"tasks": build_plan("core")})
+            launch.assert_not_called()
 
     def test_grouping(self):
         """Do not split matching frames, near duplicates, or the unpaired square's trajectory."""

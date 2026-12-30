@@ -46,38 +46,98 @@ def find_resume(weights: Path, epochs: int) -> tuple[Path, int] | None:
     return None
 
 
+def _valid_wiou_mean(value) -> float | None:
+    """Return a positive finite float WIoU running mean, or None if invalid/missing."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) and val > 0 else None
+
+
 def _save_live(trainer):
-    """Write the FP32 model paired with Adam before upstream serializes the validation EMA."""
+    """Write the FP32 model and WIoU running state(s) paired with Adam before EMA serialization."""
     import torch
+
+    from ultralytics.utils.loss import E2ELoss
 
     if trainer.epoch + 1 == trainer.epochs:
         return
+    criterion = getattr(trainer.model, "criterion", None)
+    payload: dict = {
+        "epoch": trainer.epoch,
+        "state": trainer.model.state_dict(),
+        "wiou": None,
+    }
+    if isinstance(criterion, E2ELoss):
+        # Save both branches' running means and scheduler update count separately for YOLO26.
+        branches = {}
+        for name in ("one2many", "one2one"):
+            bbox_loss = getattr(criterion, name).bbox_loss
+            if bbox_loss.iou_type == "WIoU":
+                branches[name] = getattr(bbox_loss, "_wiou_loss_mean", None)
+        payload["wiou_branches"] = branches
+        payload["e2e_updates"] = int(criterion.updates)
+    elif criterion is not None and hasattr(criterion, "bbox_loss") and criterion.bbox_loss.iou_type == "WIoU":
+        payload["wiou"] = getattr(criterion.bbox_loss, "_wiou_loss_mean", None)
     path = trainer.wdir / f"live{trainer.epoch}.pt"
     tmp = path.with_suffix(".tmp")
-    torch.save(
-        {
-            "epoch": trainer.epoch,
-            "state": trainer.model.state_dict(),
-            # YOLO26's E2ELoss wraps two CIoU criteria and has no top-level bbox_loss.
-            "wiou": getattr(getattr(trainer.model.criterion, "bbox_loss", None), "_wiou_loss_mean", None),
-        },
-        tmp,
-    )
+    torch.save(payload, tmp)
     tmp.replace(path)
 
 
 def _restore_live(trainer):
-    """Restore the live weights after the engine has recreated the optimizer and separate EMA."""
+    """Restore live FP32 weights and WIoU running state(s), refusing incomplete/corrupted resume state."""
     import torch
 
+    from ultralytics.utils.loss import E2ELoss
+
     epoch = trainer.start_epoch - 1
-    live = torch.load(trainer.wdir / f"live{epoch}.pt", map_location="cpu", weights_only=True)
-    if live["epoch"] != epoch:
-        raise ValueError("Live checkpoint epoch differs from the optimizer checkpoint")
-    trainer.model.load_state_dict(live["state"], strict=True)
-    if live["wiou"] is not None:
-        trainer.model.criterion = trainer.model.init_criterion()
-        trainer.model.criterion.bbox_loss._wiou_loss_mean = live["wiou"]
+    live_path = trainer.wdir / f"live{epoch}.pt"
+    live = torch.load(live_path, map_location="cpu", weights_only=True)
+    if live.get("epoch") != epoch:
+        raise ValueError(f"Live checkpoint epoch {live.get('epoch')} differs from optimizer checkpoint epoch {epoch}")
+    criterion = getattr(trainer.model, "criterion", None)
+    if criterion is None:
+        criterion = trainer.model.init_criterion()
+        trainer.model.criterion = criterion
+    # Validate all required WIoU states before mutating model weights or criterion state.
+    if isinstance(criterion, E2ELoss):
+        expected_updates = trainer.start_epoch
+        if "e2e_updates" in live and live["e2e_updates"] != expected_updates:
+            raise ValueError(
+                f"Live E2ELoss updates {live['e2e_updates']} differs from expected {expected_updates} in {live_path}"
+            )
+        if criterion.updates != expected_updates:
+            raise ValueError(f"Resumed E2ELoss updates {criterion.updates} differs from expected {expected_updates}")
+        restored_branches: dict[str, float] = {}
+        raw_branches = live.get("wiou_branches")
+        for name in ("one2many", "one2one"):
+            bbox_loss = getattr(criterion, name).bbox_loss
+            if bbox_loss.iou_type == "WIoU":
+                if not isinstance(raw_branches, dict) or name not in raw_branches:
+                    raise ValueError(f"Missing required WIoU branch state '{name}' in {live_path}; refusing resume")
+                val = _valid_wiou_mean(raw_branches[name])
+                if val is None:
+                    raise ValueError(
+                        f"Invalid WIoU running mean for branch '{name}' ({raw_branches[name]!r}) in {live_path}"
+                    )
+                restored_branches[name] = val
+        trainer.model.load_state_dict(live["state"], strict=True)
+        for name, val in restored_branches.items():
+            getattr(criterion, name).bbox_loss._wiou_loss_mean = val
+    elif hasattr(criterion, "bbox_loss"):
+        restored_single: float | None = None
+        if criterion.bbox_loss.iou_type == "WIoU":
+            if "wiou" not in live:
+                raise ValueError(f"Missing required WIoU state in {live_path}; refusing resume")
+            restored_single = _valid_wiou_mean(live["wiou"])
+            if restored_single is None:
+                raise ValueError(f"Invalid WIoU running mean ({live['wiou']!r}) in {live_path}; refusing resume")
+        trainer.model.load_state_dict(live["state"], strict=True)
+        if restored_single is not None:
+            criterion.bbox_loss._wiou_loss_mean = restored_single
+    else:
+        trainer.model.load_state_dict(live["state"], strict=True)
 
 
 def _publish_mask(path: Path, count: int, score: float):

@@ -37,7 +37,7 @@ train:
   cutmix: 0.0
   copy_paste: 0.0
 
-# [model, pixel corruption]. Same HSV and geometry even for 'none'.
+# [model, pixel corruption] or [model, pixel corruption, iou_type]. Same HSV and geometry even for 'none'.
 experiments:
   E01: [yolo11m-seg, none]
   E02: [yolo11m-seg, all]
@@ -50,4 +50,9 @@ experiments:
   E09: [yolo26m-seg, none]
   E10: [yolo26m-seg, all]
   E11: [yolo26s-seg, all]
+  E12: [yolo26m-fce-seg, none, WIoU]
+  E13: [yolo26m-fce-seg, all, WIoU]
+  E14: [yolo26s-fce-seg, all, WIoU]
+  E15: [yolo26m-fce-seg, all, CIoU]
+  E16: [yolo26m-seg, all, WIoU]
 seeds: [42, 123, 2026]

@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 
 SPLITS = ("val", "test")
-DIMENSIONS = ("experiment", "model", "fce_augment", "scale", "seed")
+DIMENSIONS = ("experiment", "model", "fce_augment", "iou_type", "scale", "seed")
 META = ("task", "split", *DIMENSIONS, "status", "seconds")
 WEIGHTS = {"best.pt", "best_mask.pt", "last.pt"}
 TIERS = ("analysis", "visuals", "weights")
@@ -35,6 +35,39 @@ SUMMARY_FILES = (
     "augmentation_ablation.csv",
     "model_comparison.csv",
     "scale_comparison.csv",
+    "fce26_seed_rows.csv",
+    "fce26_contrasts.csv",
+)
+EXPECTED_SEEDS = (42, 123, 2026)
+LOWER_IS_BETTER = {
+    "miss_rate",
+    "n_missed",
+    "n_false_positives",
+    "n_images_with_fp",
+    "fp_per_image",
+    "fp_image_rate",
+    "inference_ms",
+    "predict_ms",
+    "preprocess_ms",
+    "postprocess_ms",
+    "seconds",
+    "weight_bytes",
+    "params",
+    "gflops",
+}
+NEUTRAL_METRICS = {"n_images", "n_matched", "n_predictions"}
+CONTRAST_SPECS = (
+    ("structure_fce_ciou_vs_off_ciou", "structure", "E15-E10", (("E15", 1), ("E10", -1))),
+    ("structure_fce_wiou_vs_off_wiou", "structure", "E13-E16", (("E13", 1), ("E16", -1))),
+    ("loss_off_wiou_vs_off_ciou", "loss", "E16-E10", (("E16", 1), ("E10", -1))),
+    ("loss_fce_wiou_vs_fce_ciou", "loss", "E13-E15", (("E13", 1), ("E15", -1))),
+    ("interaction_2x2", "interaction", "(E13-E15)-(E16-E10)", (("E13", 1), ("E15", -1), ("E16", -1), ("E10", 1))),
+    ("augment_fce26m_all_vs_none", "augmentation", "E13-E12", (("E13", 1), ("E12", -1))),
+    ("cross_gen_m_fce26_vs_fce11", "cross_gen", "E13-E06", (("E13", 1), ("E06", -1))),
+    ("cross_gen_s_fce26_vs_fce11", "cross_gen", "E14-E08", (("E14", 1), ("E08", -1))),
+    ("cross_gen_m_none_fce26_vs_yolo26", "cross_gen", "E12-E09", (("E12", 1), ("E09", -1))),
+    ("cross_gen_m_all_fce26_vs_yolo26", "cross_gen", "E13-E10", (("E13", 1), ("E10", -1))),
+    ("cross_gen_s_all_fce26_vs_yolo26", "cross_gen", "E14-E11", (("E14", 1), ("E11", -1))),
 )
 REPORTS = (*SUMMARY_FILES, "config.json", "status.json", "pipeline.log")
 ENVIRONMENT = ("environment.txt", "git_info.json", "gpu_info.txt", "pip_freeze.txt")
@@ -261,6 +294,173 @@ def _chart(path: Path, split: str, comparisons: list[dict]) -> None:
     path.write_text("\n".join([*svg, "</g></svg>"]), encoding="utf-8")
 
 
+def _metric_direction(metric: str) -> str:
+    """Annotate optimization direction so counts and latencies are not misread."""
+    if metric in LOWER_IS_BETTER:
+        return "lower_is_better"
+    if metric in NEUTRAL_METRICS:
+        return "neutral"
+    return "higher_is_better"
+
+
+def _seed_rows(batch: str, rows: list[dict], robustness: list[dict]) -> list[dict]:
+    """Build one normalized row per (task, split, scenario) across all seeds for offline pairing."""
+    merged: dict[tuple[str, str, str], dict] = {}
+    for row in rows:
+        split = row.get("split")
+        if split not in SPLITS:
+            continue
+        model = str(row.get("model") or "")
+        key = (str(row["task"]), split, "clean")
+        merged[key] = {
+            **row,
+            "batch_id": batch,
+            "architecture": "fce" if "-fce-" in model else "official",
+            "scenario": "clean",
+        }
+    for row in robustness:
+        split = row.get("split")
+        scenario = str(row.get("scenario") or "")
+        if split not in SPLITS or not scenario:
+            continue
+        model = str(row.get("model") or "")
+        key = (str(row["task"]), split, scenario)
+        base = merged.get(key, {})
+        # Keep metrics.json clean AP/speed fields on the merged clean row while adding scenario metrics.
+        merged[key] = {
+            **row,
+            **{k: v for k, v in base.items() if k not in row or row[k] is None},
+            "batch_id": batch,
+            "architecture": "fce" if "-fce-" in model else "official",
+            "scenario": scenario,
+        }
+    return [merged[key] for key in sorted(merged)]
+
+
+def _fce26_contrasts(batch: str, tasks: dict, seed_rows: list[dict]) -> list[dict]:
+    """Compute paired three-seed contrasts for completed tasks; mark absent historical terms explicitly."""
+    present_experiments = {str(meta.get("experiment")) for meta in tasks.values()}
+    fce26_experiments = {f"E{i:02d}" for i in range(12, 17)}
+    if not (present_experiments & fce26_experiments):
+        return []
+    indexed: dict[tuple[str, int, str, str], dict] = {}
+    observed_metrics: dict[tuple[str, str], set[str]] = defaultdict(set)
+    observed_seeds: set[int] = set(EXPECTED_SEEDS)
+    skip_cols = set(META) | {
+        "batch_id",
+        "architecture",
+        "scenario",
+        "robustness_base_seed",
+        "imgsz",
+        "match_iou",
+        "conf",
+        "boundary_tolerance_px",
+    }
+    for row in seed_rows:
+        if row.get("status") != "COMPLETED" or row.get("split") not in SPLITS:
+            continue
+        seed = row.get("seed")
+        if type(seed) is not int:
+            continue
+        observed_seeds.add(seed)
+        split, scenario = row["split"], row["scenario"]
+        indexed[(str(row["experiment"]), seed, split, scenario)] = row
+        for key, value in row.items():
+            if key not in skip_cols and type(value) in (int, float):
+                observed_metrics[(split, scenario)].add(key)
+
+    seeds = tuple(sorted(observed_seeds))
+    out: list[dict] = []
+    for name, kind, formula, terms in CONTRAST_SPECS:
+        absent = [exp for exp, _ in terms if exp not in present_experiments]
+        if absent:
+            # Never fill zeros or fabricate numbers when historical reference experiments are not in this batch.
+            for split, scenario in sorted(observed_metrics):
+                for metric in sorted(observed_metrics[(split, scenario)]):
+                    out.append(
+                        {
+                            "batch_id": batch,
+                            "contrast": name,
+                            "kind": kind,
+                            "formula": formula,
+                            "split": split,
+                            "scenario": scenario,
+                            "metric": metric,
+                            "direction": _metric_direction(metric),
+                            "row_type": "summary",
+                            "seed": "all",
+                            "n_valid": 0,
+                            "n_expected": len(seeds),
+                            "diff": None,
+                            "mean": None,
+                            "std": None,
+                            "status": "awaiting_history",
+                            "missing_experiments": ",".join(absent),
+                        }
+                    )
+            continue
+        for split, scenario in sorted(observed_metrics):
+            for metric in sorted(observed_metrics[(split, scenario)]):
+                paired: list[tuple[int, float]] = []
+                for seed in seeds:
+                    values = []
+                    for exp, sign in terms:
+                        row = indexed.get((exp, seed, split, scenario))
+                        val = row.get(metric) if row is not None else None
+                        if isinstance(val, bool) or not isinstance(val, (int, float)):
+                            values = []
+                            break
+                        values.append(sign * float(val))
+                    if values:
+                        diff = sum(values)
+                        paired.append((seed, diff))
+                        out.append(
+                            {
+                                "batch_id": batch,
+                                "contrast": name,
+                                "kind": kind,
+                                "formula": formula,
+                                "split": split,
+                                "scenario": scenario,
+                                "metric": metric,
+                                "direction": _metric_direction(metric),
+                                "row_type": "paired_seed",
+                                "seed": seed,
+                                "n_valid": 1,
+                                "n_expected": len(seeds),
+                                "diff": diff,
+                                "mean": None,
+                                "std": None,
+                                "status": "ok",
+                                "missing_experiments": "",
+                            }
+                        )
+                diffs = [d for _, d in paired]
+                status = "ok" if len(diffs) == len(seeds) else "partial" if diffs else "missing"
+                out.append(
+                    {
+                        "batch_id": batch,
+                        "contrast": name,
+                        "kind": kind,
+                        "formula": formula,
+                        "split": split,
+                        "scenario": scenario,
+                        "metric": metric,
+                        "direction": _metric_direction(metric),
+                        "row_type": "summary",
+                        "seed": "all",
+                        "n_valid": len(diffs),
+                        "n_expected": len(seeds),
+                        "diff": None,
+                        "mean": mean(diffs) if diffs else None,
+                        "std": stdev(diffs) if len(diffs) > 1 else None,
+                        "status": status,
+                        "missing_experiments": "",
+                    }
+                )
+    return out
+
+
 def summarize(run: Path) -> None:
     """Write batch tables, split comparisons, basic plots and a readable status report.
 
@@ -319,6 +519,49 @@ def summarize(run: Path) -> None:
                 if row["experiment"] in experiments and row["status"] == "COMPLETED" and row["seed"] == 42
             ]
             _table(stage / f"{filename}.csv", view, META)
+        seed_rows = _seed_rows(batch, rows, robustness)
+        _table(
+            stage / "fce26_seed_rows.csv",
+            seed_rows,
+            (
+                "batch_id",
+                "task",
+                "split",
+                "scenario",
+                "experiment",
+                "model",
+                "architecture",
+                "fce_augment",
+                "iou_type",
+                "scale",
+                "seed",
+                "status",
+            ),
+        )
+        contrasts = _fce26_contrasts(batch, tasks, seed_rows)
+        _table(
+            stage / "fce26_contrasts.csv",
+            contrasts,
+            (
+                "batch_id",
+                "contrast",
+                "kind",
+                "formula",
+                "split",
+                "scenario",
+                "metric",
+                "direction",
+                "row_type",
+                "seed",
+                "n_valid",
+                "n_expected",
+                "diff",
+                "mean",
+                "std",
+                "status",
+                "missing_experiments",
+            ),
+        )
         (stage / "summary.json").write_text(_dump({"batch_id": batch, "rows": rows}), encoding="utf-8")
         (stage / "RUN_SUMMARY.txt").write_text(_run_summary(batch, tasks), encoding="utf-8")
         for split in SPLITS:
@@ -358,7 +601,7 @@ def _batch_paths(tier: str):
             yield ("reproducibility", name)
         for name in ENVIRONMENT:
             yield ("reproducibility", "resume", name)
-        for name in ("yolo11-seg.yaml", "yolo11-fce-seg.yaml", "yolo26-seg.yaml"):
+        for name in ("yolo11-seg.yaml", "yolo11-fce-seg.yaml", "yolo26-seg.yaml", "yolo26-fce-seg.yaml"):
             yield ("reproducibility", "model_configs", name)
     elif tier == "visuals":
         for split in SPLITS:

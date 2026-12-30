@@ -235,6 +235,103 @@ def test_cfg_and_v8_detection_loss_wiou():
     total_loss.sum().backward()
 
 
+def test_bbox_wiou_fp16_guard():
+    """Verify FP16/BF16 disjoint and large boxes promote to FP32 without overflow, leaving FP32 unchanged."""
+    for dtype in (torch.float16, torch.bfloat16):
+        b1 = torch.tensor([[0.0, 0.0, 10.0, 10.0]], dtype=dtype)
+        b2 = torch.tensor([[150.0, 150.0, 160.0, 160.0]], dtype=dtype)
+        w = bbox_wiou(b1, b2, xywh=False)
+        assert w.dtype == torch.float32 and torch.isfinite(w).all()
+        w_ref = bbox_wiou(b1.float(), b2.float(), xywh=False)
+        torch.testing.assert_close(w, w_ref)
+
+    b1_large = torch.tensor([[1e3, 1e3, 1e3 + 1.0, 1e3 + 1.0]], dtype=torch.float16)
+    b2_large = torch.tensor([[0.0, 0.0, 1.0, 1.0]], dtype=torch.float16)
+    w_large = bbox_wiou(b1_large, b2_large, xywh=False)
+    assert w_large.dtype == torch.float32 and torch.isfinite(w_large).all()
+
+
+def test_yolo26_fce_seg_models_and_losses():
+    """Verify YOLO26-FCE-seg parses n/s/m/l/x, runs square/non-square, and configures dual-branch loss types."""
+    from typing import Any, cast
+
+    from torch import nn
+
+    from ultralytics.nn.modules import Segment26
+    from ultralytics.nn.tasks import SegmentationModel
+    from ultralytics.utils.loss import E2ELoss, SegmentLoss26
+
+    # Verify all five scales parse cleanly with Segment26, end2end=True, reg_max=1, and P3-P5 strides.
+    for scale in ("n", "s", "m", "l", "x"):
+        model = SegmentationModel(cfg=f"yolo26{scale}-fce-seg.yaml", ch=3, nc=2, verbose=False)
+        layers = cast(nn.Sequential, model.model)
+        head = cast(Segment26, layers[-1])
+        yaml_cfg = cast(dict[str, Any], model.yaml)
+        assert isinstance(head, Segment26) and head.reg_max == 1 and yaml_cfg.get("end2end") is True
+        assert all(getattr(head, b, None) is not None for b in ("one2one_cv2", "one2one_cv3", "one2one_cv4"))
+        assert [int(s) for s in model.stride] == [8, 16, 32]
+        assert isinstance(layers[5], BiCoordCrossAtt) and isinstance(layers[8], BiCoordCrossAtt)
+        assert all(isinstance(layers[i], BiFPN_Concat) for i in (14, 17, 20, 23))
+
+    # Square and non-square forward/backward for s/m scales, plus E13/E15/E16 loss-type verification.
+    masks = torch.zeros(2, 16, 24)
+    masks[:, 4:12, 6:18] = 1
+    batch = {
+        "img": torch.randn(2, 3, 64, 96),
+        "batch_idx": torch.tensor([0, 1]),
+        "cls": torch.tensor([[0.0], [1.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]]),
+        "masks": masks,
+        "sem_masks": torch.zeros(2, 16, 24, dtype=torch.long),
+    }
+    for cfg, iou_type in (
+        ("yolo26s-fce-seg.yaml", "WIoU"),
+        ("yolo26m-fce-seg.yaml", "WIoU"),
+        ("yolo26m-fce-seg.yaml", "CIoU"),
+        ("yolo26m-seg.yaml", "WIoU"),
+    ):
+        model = SegmentationModel(cfg=cfg, ch=3, nc=2, verbose=False)
+        model.__dict__["args"] = get_cfg(overrides={"iou_type": iou_type})
+        model.train()
+        loss, items = model.loss(batch)
+        crit = model.criterion
+        assert isinstance(crit, E2ELoss)
+        assert isinstance(crit.one2many, SegmentLoss26) and isinstance(crit.one2one, SegmentLoss26)
+        assert crit.one2many.bbox_loss.iou_type == iou_type
+        assert crit.one2one.bbox_loss.iou_type == iou_type
+        assert crit.one2many.bbox_loss.dfl_loss is None and crit.one2one.bbox_loss.dfl_loss is None
+        assert "l1_loss" in items and "sem_loss" in items and items["sem_loss"].item() > 0
+        assert torch.isfinite(loss).all() and all(torch.isfinite(v).all() for v in items.values())
+        if iou_type == "WIoU":
+            assert hasattr(crit.one2many.bbox_loss, "_wiou_loss_mean")
+            assert hasattr(crit.one2one.bbox_loss, "_wiou_loss_mean")
+            assert crit.one2many.bbox_loss is not crit.one2one.bbox_loss
+        else:
+            assert not hasattr(crit.one2many.bbox_loss, "_wiou_loss_mean")
+        loss.sum().backward()
+        layers = cast(nn.Sequential, model.model)
+        head = layers[-1]
+        for branch in ("cv2", "cv3", "cv4", "one2one_cv2", "one2one_cv3", "one2one_cv4", "proto"):
+            grads = [p.grad for p in getattr(head, branch).parameters() if p.grad is not None]
+            assert grads and all(torch.isfinite(g).all() for g in grads)
+            assert any(g.abs().max() > 0 for g in grads)
+        if "-fce-" in cfg:
+            for idx in (5, 8):
+                grads = [p.grad for p in layers[idx].parameters() if p.grad is not None]
+                assert grads and all(torch.isfinite(g).all() for g in grads)
+                assert any(g.abs().max() > 0 for g in grads)
+            # Non-square inference path (end2end NMS-free output + no semantic logits in eval mode).
+            model.eval()
+            with torch.no_grad():
+                pred_eval = model(torch.randn(1, 3, 64, 96))
+            assert isinstance(pred_eval, tuple) and not isinstance(pred_eval[1]["one2one"]["proto"], tuple)
+            att5, att8 = cast(BiCoordCrossAtt, layers[5]), cast(BiCoordCrossAtt, layers[8])
+            assert att5._last_attn_h is not None and att5._last_attn_h.shape == (1, 4, 8, 12)
+            assert att5._last_attn_w is not None and att5._last_attn_w.shape == (1, 4, 12, 8)
+            assert att8._last_attn_h is not None and att8._last_attn_h.shape == (1, 4, 4, 6)
+            assert att8._last_attn_w is not None and att8._last_attn_w.shape == (1, 4, 6, 4)
+
+
 def test_yolo26_e2e_loss_wiou():
     """Verify YOLO26 end-to-end loss (reg_max=1, L1 branch) works cleanly with iou_type='WIoU'."""
     from ultralytics.utils.loss import E2ELoss
@@ -264,12 +361,14 @@ if __name__ == "__main__":
         test_fce_modules_forward_backward,
         test_fce_yaml_models_build_and_forward,
         test_bbox_wiou_properties,
+        test_bbox_wiou_fp16_guard,
         test_wiouv3_focusing_curve_shape,
         test_wiouv3_focusing_monotonicity,
         test_wiouv3_invalid_batch_and_recovery,
         test_wiouv3_validation_recovers_after_bad_boxes,
         test_bbox_loss_dfl_and_l1_branches,
         test_cfg_and_v8_detection_loss_wiou,
+        test_yolo26_fce_seg_models_and_losses,
         test_yolo26_e2e_loss_wiou,
     ]
     for fn in tests:
