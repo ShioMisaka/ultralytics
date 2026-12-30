@@ -75,7 +75,7 @@ Get-ChildItem fce_seg_YYYYMMDD_HHMMSS_analysis.tar.gz.sha256 | ForEach-Object {
 ## 4. 划分与实验口径
 
 - `prepare_dataset.py` 按编号、尺度和位置轨迹冻结候选组，非随机逐图划分。圆件 `i` 与 `i+35`、方板 `i` 与 `i+32` 同组（`square_0013` 缺号，0045 随所在轨迹）。**不是已确认的同步双目对**。为保留完整轨迹和测试集两类三档，训练/验证/测试为 **93/18/22**，没有硬凑 8:1:1。验证为圆件 24–28、方板 22–25 及其对应帧；测试为圆件 19–23、方板 16–21 及其对应帧。验证无小圆件，不能推断该分层表现。正式使用前建议核对 `reproducibility/split_manifest.csv`、`closest_pairs.csv` 和 `dataset_statistics.json`。缩略图灰度差只供筛查，不证明采集独立。
-- `experiments.yaml` 定义公共参数和任务。`core` 跑 E01–06：YOLO11m 的 none/all，FCE m 的 none/lowlight/radiation/all。`standard` 增加 E07–08（YOLO11s 与 FCE s，均 all）、E09–10（YOLO26m，none/all）、E11（YOLO26s，all），共 11 个 seed 42 任务。`full` 将 E01–E11 各跑 42、123、2026，共 33 个任务。`fce26` 仅跑新增的 E12–E16 × 三种子，共 **15 个任务（3000 轮）**，仅依赖 `yolo26m-seg.pt` 与 `yolo26s-seg.pt`。各套件范围均显式冻结，互不自动扩展。
+- `experiments.yaml` 定义公共参数和任务。`core` 跑 E01–06：YOLO11m 的 none/all，FCE m 的 none/lowlight/radiation/all。`standard` 增加 E07–08（YOLO11s 与 FCE s，均 all）、E09–10（YOLO26m，none/all）、E11（YOLO26s，all），共 11 个 seed 42 任务。`full` 将 E01–E11 各跑 42、123、2026，共 33 个任务。`fce26` 仅跑新增的 E12–E16 × 三种子，共 **15 个任务（3000 轮）**，仅依赖 `yolo26m-seg.pt` 与 `yolo26s-seg.pt`。`all` 在单批次内完整运行 E01–E16 × 三种子，共 **48 个任务（9600 轮）**，依赖全部 4 份官方权重并自动预检 `E06/E10/E13/E14/E16`（同时产出无 `awaiting_history` 的全套 11 组三种子对照）。各套件范围均显式冻结，互不自动扩展。
   - **E12–E16 矩阵**：E12（`yolo26m-fce-seg`, `none`, `WIoU`）、E13（`yolo26m-fce-seg`, `all`, `WIoU`）、E14（`yolo26s-fce-seg`, `all`, `WIoU`）、E15（`yolo26m-fce-seg`, `all`, `CIoU`）、E16（`yolo26m-seg`, `all`, `WIoU`）。
   - **二因素对照（YOLO26m 全增强）**：官方 `CIoU`（E10 历史）/ 官方 `WIoU`（E16）/ FCE `CIoU`（E15）/ FCE `WIoU`（E13）。结构差 `E15-E10`、`E13-E16`；损失差 `E16-E10`、`E13-E15`；交互差 `(E13-E15)-(E16-E10)`。
   - **跨代对照**：E13 vs E06（m）、E14 vs E08（s）、E12 vs E09、E13 vs E10、E14 vs E11。

@@ -31,6 +31,7 @@ SUITE_EXPERIMENTS = {
     "standard": {f"E{i:02d}" for i in range(1, 12)},
     "full": {f"E{i:02d}" for i in range(1, 12)},
     "fce26": {f"E{i:02d}" for i in range(12, 17)},
+    "all": {f"E{i:02d}" for i in range(1, 17)},
 }
 VALID_IOU_TYPES = {"CIoU", "DIoU", "GIoU", "WIoU"}
 
@@ -42,7 +43,7 @@ def build_plan(suite: str) -> dict:
     spec = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
     tasks = {}
     subset = SUITE_EXPERIMENTS[suite]
-    seeds = spec["seeds"] if suite in {"full", "fce26"} else spec["seeds"][:1]
+    seeds = spec["seeds"] if suite in {"full", "fce26", "all"} else spec["seeds"][:1]
     for seed in seeds:
         for code, entry in spec["experiments"].items():
             if code not in subset:
@@ -248,7 +249,13 @@ def _queue(run: Path, config: dict, state: dict, lock_fds: tuple[int, ...] = ())
     if config["suite"] != "smoke" and not state.get("smoke_passed"):
         smoke = run / "_work/smoke"
         smoke.mkdir(exist_ok=True)
-        probe_ids = {"E13", "E14", "E16"} if config["suite"] == "fce26" else {"E06", "E10"}
+        probe_ids = (
+            {"E06", "E10", "E13", "E14", "E16"}
+            if config["suite"] == "all"
+            else {"E13", "E14", "E16"}
+            if config["suite"] == "fce26"
+            else {"E06", "E10"}
+        )
         probes = {name: task for name, task in tasks.items() if task["experiment"] in probe_ids and task["seed"] == 42}
         if not probes:
             raise ValueError(f"No preflight probes matched suite {config['suite']!r} ({sorted(probe_ids)})")
@@ -379,7 +386,7 @@ def main() -> int:
     action.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--val-only", action="store_true", help="Do not open the held-out test set")
-    parser.add_argument("--suite", choices=("smoke", "core", "standard", "full", "fce26"), default="full")
+    parser.add_argument("--suite", choices=("smoke", "core", "standard", "full", "fce26", "all"), default="full")
     parser.add_argument("--data-root", type=Path, help="250126_dataset/origin")
     parser.add_argument("--weights-dir", type=Path)
     parser.add_argument("--output-root", type=Path, default=Path.home() / "fce-workspace/runs")

@@ -21,10 +21,18 @@ class QueueTests(unittest.TestCase):
 
     def test_plan(self):
         """New and legacy suites keep exact counts, unique task names, and explicit loss assignments."""
-        for suite, n in (("smoke", 1), ("core", 6), ("standard", 11), ("full", 33), ("fce26", 15)):
+        for suite, n in (("smoke", 1), ("core", 6), ("standard", 11), ("full", 33), ("fce26", 15), ("all", 48)):
             plan = build_plan(suite)
             self.assertEqual(len(plan), n)
             self.assertEqual(len({(x["experiment"], x["seed"]) for x in plan.values()}), n)
+        all_plan = build_plan("all")
+        self.assertEqual({t["experiment"] for t in all_plan.values()}, {f"E{i:02d}" for i in range(1, 17)})
+        self.assertEqual(
+            {t["source"] for t in all_plan.values()},
+            {"yolo11m-seg.pt", "yolo11s-seg.pt", "yolo26m-seg.pt", "yolo26s-seg.pt"},
+        )
+        for i in range(1, 17):
+            self.assertEqual([t["seed"] for t in all_plan.values() if t["experiment"] == f"E{i:02d}"], [42, 123, 2026])
         full = build_plan("full")
         for i in range(1, 12):
             self.assertEqual([t["seed"] for t in full.values() if t["experiment"] == f"E{i:02d}"], [42, 123, 2026])
@@ -69,6 +77,14 @@ class QueueTests(unittest.TestCase):
                 _queue(run, {"suite": "fce26", "train": {}, "test": True}, state26)
             self.assertEqual([c.args[1][:3] for c in launch.call_args_list], ["E13", "E14", "E16"])
             self.assertFalse(state26.get("smoke_passed"))
+
+            launch.reset_mock(side_effect=True)
+            launch.side_effect = [None, None, None, None, OSError("all preflight failed")]
+            state_all = {"tasks": build_plan("all")}
+            with self.assertRaisesRegex(OSError, "all preflight failed"):
+                _queue(run, {"suite": "all", "train": {}, "test": True}, state_all)
+            self.assertEqual([c.args[1][:3] for c in launch.call_args_list], ["E06", "E10", "E13", "E14", "E16"])
+            self.assertFalse(state_all.get("smoke_passed"))
 
             launch.reset_mock(side_effect=True)
             with self.assertRaisesRegex(ValueError, "No preflight probes"):
